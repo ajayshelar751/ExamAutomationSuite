@@ -79,7 +79,18 @@ def parse_header_footer(text):
     sap_no = sap_roll_m.group(1).strip() if sap_roll_m else ""
     roll_no = sap_roll_m.group(2).strip() if sap_roll_m else ""
 
-    programme = extract_field(r"Programme\s*:?\s*(.+)", text)
+    prog_block_m = re.search(
+        r"Student No\.?\s*/\s*Roll No\.?[^\n]*\n(.*?)(?=\n\s*Year\s*&\s*Semester\b)",
+        text, re.IGNORECASE | re.DOTALL,
+    )
+    if prog_block_m:
+        prog_lines = [
+            re.sub(r"^\s*Programme\s*:?\s*", "", ln, flags=re.IGNORECASE).strip()
+            for ln in prog_block_m.group(1).splitlines()
+        ]
+        programme = re.sub(r"\s+", " ", " ".join(p for p in prog_lines if p)).strip()
+    else:
+        programme = extract_field(r"Programme\s*:?\s*(.+)", text)
     year_sem = extract_field(r"Year\s*&\s*Semester\s*:?\s*(.+)", text)
     academic_year = extract_field(r"Academic Year\s*:?\s*([0-9]{4}\s*-\s*[0-9]{4})", text)
 

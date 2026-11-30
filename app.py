@@ -98,6 +98,14 @@ else:
     _gste_import_error_message = None
 
 try:
+    from Modules.GradeSheet_to_Gazette.gradesheet_to_gazette_verifier import show as gradesheet_to_gazette_verifier
+except Exception as import_error:
+    gradesheet_to_gazette_verifier = None
+    _gsgv_import_error_message = str(import_error)
+else:
+    _gsgv_import_error_message = None
+
+try:
     from Modules.Gracing_Checker.gracing_checker import show as gracing_checker
 except Exception as import_error:
     gracing_checker = None
@@ -230,6 +238,7 @@ tools_list = [
     "Rank List Generator",
     "Result Gazette PDF to Excel",
     "Grade Sheet to Excel",
+    "GradeSheet to Gazette Verifier",
     "Convocation Data Generator",
     "DigiLocker Reconciliation",
     "Duplicate Checker",
@@ -369,6 +378,11 @@ if st.session_state.selected_tool == "Dashboard":
             "name": "Grade Sheet to Excel",
             "icon": "gradesheet",
             "desc": "Extract student demographics, multi-semester progression, CA/ESE marks, and grade summaries from Grade Sheet PDFs to Excel.",
+        },
+        {
+            "name": "GradeSheet to Gazette Verifier",
+            "icon": "verifier",
+            "desc": "Cross-verify Result Gazette & optional Reval Gazette PDFs 1-to-1 against Grade Sheets and export Red/Yellow mismatch-highlighted Excel workbooks.",
         },
         {
             "name": "Convocation Data Generator",
@@ -557,6 +571,19 @@ elif st.session_state.selected_tool == "Grade Sheet to Excel":
             "This tool could not be loaded due to an import error:\n\n"
             f"`{_gste_import_error_message}`\n\n"
             "Ensure that `Modules/Grade_Sheet_to_Excel/grade_sheet_to_excel.py` exists "
+            "and defines a `show()` or `main()` entry point function."
+        )
+
+# 9b. GradeSheet to Gazette Verifier
+elif st.session_state.selected_tool == "GradeSheet to Gazette Verifier":
+    if gradesheet_to_gazette_verifier is not None:
+        gradesheet_to_gazette_verifier()
+    else:
+        st.title("GradeSheet to Gazette Verifier")
+        st.error(
+            "This tool could not be loaded due to an import error:\n\n"
+            f"`{_gsgv_import_error_message}`\n\n"
+            "Ensure that `Modules/GradeSheet_to_Gazette/gradesheet_to_gazette_verifier.py` exists "
             "and defines a `show()` or `main()` entry point function."
         )
 

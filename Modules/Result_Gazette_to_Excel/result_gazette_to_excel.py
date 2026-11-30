@@ -337,7 +337,7 @@ def parse_page_1(text):
         )
 
     prog_match = re.search(
-        r"(Bachelor of [^\n\r]+|Master of [^\n\r]+|M\.Com[^\n\r]*|B\.Sc[^\n\r]*|B\.Com[^\n\r]*|B\.A\.[^\n\r]*|B\.M\.S[^\n\r]*)",
+        r"(Bachelor of [^\n\r]+|Masters? of [^\n\r]+|M\.Com[^\n\r]*|B\.Sc[^\n\r]*|B\.Com[^\n\r]*|B\.A\.[^\n\r]*|B\.M\.S[^\n\r]*)",
         text or "",
         re.IGNORECASE,
     )
