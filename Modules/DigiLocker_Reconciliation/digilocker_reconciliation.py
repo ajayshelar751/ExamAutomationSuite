@@ -23,7 +23,7 @@ from typing import Any, Iterable, Literal
 import openpyxl
 import pandas as pd
 import streamlit as st
-from openpyxl.styles import Font, PatternFill
+from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
 
 try:
@@ -1328,54 +1328,73 @@ def _format_period_short(year_int: int, month_int: int, month_short: str) -> str
 
 def _collect_exam_periods(
     dataset: LoadedDataset,
-) -> dict[tuple[str, str], set[tuple[int, int, str]]]:
-    """Collect distinct (year_int, month_int, month_short) exam attempts per (regn_no, sem)."""
-    periods: dict[tuple[str, str], set[tuple[int, int, str]]] = {}
+) -> dict[tuple[str, str], dict[tuple[int, int, str], bool]]:
+    """Collect distinct (year_int, month_int, month_short) -> is_fail map per (regn_no, sem)."""
+    period_results: dict[tuple[str, str], dict[tuple[int, int, str], set[str]]] = {}
     regns = _normalize_key_series(dataset, "regn_no").tolist()
     sems = _normalize_key_series(dataset, "sem").tolist()
     yrs = _get_col_series(dataset, "year").tolist()
     mos = _get_col_series(dataset, "month").tolist()
+    ress = _get_col_series(dataset, "result").tolist()
 
-    for regn, sem, y_raw, m_raw in zip(regns, sems, yrs, mos):
+    for regn, sem, y_raw, m_raw, r_raw in zip(regns, sems, yrs, mos, ress):
         if not regn or not sem:
             continue
         yr_int = parse_year(y_raw)
         mo_int, mo_norm = parse_month(m_raw)
         mo_short = _short_month_label(mo_int, mo_norm)
+        res_norm = norm_text(r_raw, case_insensitive=True)
         if yr_int > 0 or mo_int > 0 or mo_short:
-            periods.setdefault((regn, sem), set()).add((yr_int, mo_int, mo_short))
+            period_results.setdefault((regn, sem), {}).setdefault(
+                (yr_int, mo_int, mo_short), set()
+            ).add(res_norm)
+
+    periods: dict[tuple[str, str], dict[tuple[int, int, str], bool]] = {}
+    for key, pmap in period_results.items():
+        periods[key] = {
+            p: ("FAIL" in rset and "PASS" not in rset) for p, rset in pmap.items()
+        }
     return periods
 
 
 def _format_attempt_cell(
     canon_period: tuple[int, int, str],
-    all_periods: set[tuple[int, int, str]],
+    all_periods: dict[tuple[int, int, str], bool],
+    *,
+    canon_is_fail: bool = False,
     fallback_label: str = "",
 ) -> str:
-    """Format canonical attempt first, with distinct earlier attempts newest-to-oldest in brackets."""
-    canon_str = _format_period_short(*canon_period)
+    """Format canonical attempt first (with [F] if failed), wrapping each Month-Year pair cleanly."""
+    base_canon = _format_period_short(*canon_period)
+    c_fail = canon_is_fail or all_periods.get(canon_period, False)
+    canon_str = f"{base_canon} [F]" if (base_canon and c_fail) else base_canon
+
     other_periods = sorted(
         (p for p in all_periods if p != canon_period and _format_period_short(*p) != ""),
         key=lambda p: (p[0], p[1], p[2]),
         reverse=True,
     )
     other_strs: list[str] = []
-    seen_labels: set[str] = {canon_str} if canon_str else set()
+    seen_base_labels: set[str] = {base_canon} if base_canon else set()
     for p in other_periods:
-        lbl = _format_period_short(*p)
-        if lbl and lbl not in seen_labels:
-            seen_labels.add(lbl)
-            other_strs.append(lbl)
+        base_lbl = _format_period_short(*p)
+        if base_lbl and base_lbl not in seen_base_labels:
+            seen_base_labels.add(base_lbl)
+            p_fail = all_periods.get(p, False)
+            other_strs.append(f"{base_lbl} [F]" if p_fail else base_lbl)
 
     if canon_str and other_strs:
-        return f"{canon_str} ({', '.join(other_strs)})"
+        joined_others = ",\n".join(other_strs)
+        return f"{canon_str}\n({joined_others})"
     if canon_str:
         return canon_str
     if other_strs:
         if len(other_strs) == 1:
             return other_strs[0]
-        return f"{other_strs[0]} ({', '.join(other_strs[1:])})"
-    return fallback_label or "PRESENT"
+        joined_rest = ",\n".join(other_strs[1:])
+        return f"{other_strs[0]}\n({joined_rest})"
+    base_fb = fallback_label or "PRESENT"
+    return f"{base_fb} [F]" if (canon_is_fail and "[F]" not in base_fb) else base_fb
 
 
 def _ingest_dataset_for_student_map(
@@ -2269,7 +2288,8 @@ def run_reconciliation(
                         int(sd["month_int"] or 0),
                         sd["month_short"],
                     )
-                    attempt_pool = sap_raw_periods.get((regn, s), set())
+                    attempt_pool = sap_raw_periods.get((regn, s), {})
+                    canon_is_fail = sd["result"] == "FAIL"
                     fallback_lbl = sd["result"] or "SAP"
                 else:
                     assert ed is not None
@@ -2278,11 +2298,15 @@ def run_reconciliation(
                         int(ed["month_int"] or 0),
                         ed["month_short"],
                     )
-                    attempt_pool = email_raw_periods.get((regn, s), set())
+                    attempt_pool = email_raw_periods.get((regn, s), {})
+                    canon_is_fail = ed["result"] == "FAIL"
                     fallback_lbl = ed["result"] or "EMAIL"
 
                 pivot_sem_cells[col_label] = _format_attempt_cell(
-                    canon_p, attempt_pool, fallback_label=fallback_lbl
+                    canon_p,
+                    attempt_pool,
+                    canon_is_fail=canon_is_fail,
+                    fallback_label=fallback_lbl,
                 )
 
                 sem_has_red = False
@@ -2422,6 +2446,18 @@ def run_reconciliation(
         row_dict.update(sem_cells)
         student_rows.append(row_dict)
 
+        abc_prof_status, _ = validate_abc_id(prof["abc_account_id"])
+        apaar_prefix = ""
+        if abc_prof_status == "MISSING":
+            apaar_prefix = "APAAR Id not available."
+        elif abc_prof_status in ("DUMMY", "INVALID_FORMAT"):
+            apaar_prefix = "APAAR Id invalid/dummy."
+
+        combined_remarks: list[str] = []
+        if apaar_prefix:
+            combined_remarks.append(apaar_prefix)
+        combined_remarks.extend(pivot_remark_notes)
+
         pivot_row: dict[str, Any] = {
             "regn_no": prof["regn_no"],
             "cname": prof["cname"],
@@ -2430,10 +2466,10 @@ def run_reconciliation(
             "abc_account_id": prof["abc_account_id"],
         }
         pivot_row.update(pivot_sem_cells)
-        pivot_row["Remark"] = " | ".join(pivot_remark_notes) if pivot_remark_notes else "All OK"
+        pivot_row["Remark"] = " | ".join(combined_remarks) if combined_remarks else "All OK"
         pivot_rows.append(pivot_row)
 
-    student_report_df = pd.DataFrame(student_rows)
+    student_report_df = _sort_df_by_admission_year(pd.DataFrame(student_rows))
     pivot_columns = [
         "regn_no",
         "cname",
@@ -2443,7 +2479,7 @@ def run_reconciliation(
         *semester_columns,
         "Remark",
     ]
-    student_pivot_df = (
+    student_pivot_df = _sort_df_by_admission_year(
         pd.DataFrame(pivot_rows, columns=pivot_columns)
         if pivot_rows
         else pd.DataFrame(columns=pivot_columns)
@@ -2538,12 +2574,154 @@ EXPORT_TEXT_ID_COLUMNS: set[str] = PROTECTED_ID_COLUMNS | {
     "sap_value",
 }
 
+CENTER_ALIGN_COLUMNS: set[str] = (
+    PROTECTED_ID_COLUMNS
+    | NUMERIC_COLUMNS
+    | DATE_COLUMNS
+    | MONTH_COLUMNS
+    | YEAR_COLUMNS
+    | {
+        "abc_id",
+        "original_abc_id",
+        "recovered_abc_id",
+        "email_abc_id",
+        "sap_abc_id",
+        "resolved_abc_id",
+        "count",
+        "email_year",
+        "sap_year",
+        "email_month",
+        "sap_month",
+        "email_tot_mrks",
+        "sap_tot_mrks",
+        "email_sgpa",
+        "sap_sgpa",
+        "total_sap_sems",
+        "uploaded_sap_sems",
+        "pending_sap_sems",
+        "email_only_sems",
+        "sap_conflict_count",
+        "cross_file_anomalies",
+        "total_anomalies",
+        "value_mismatch_count",
+        "missing_field_count",
+        "value_mismatches",
+        "missing_in_sap",
+        "missing_in_email",
+        "total_actionable",
+        "format_only_diffs",
+        "excel_row",
+        "__uploaded_row__",
+        "doi",
+        "dor",
+        "dov",
+        "insert_date",
+        "r_insert_date",
+        "source_insert_date",
+    }
+)
+
+LEFT_TEXT_COLUMNS: set[str] = {
+    "cname",
+    "aadhaar_name",
+    "fname",
+    "mname",
+    "course_name",
+    "remark",
+    "category",
+    "metric",
+    "status",
+    "overall_status",
+    "recommended_action",
+    "recovery_source",
+    "source_file",
+    "csv_filename",
+    "uploaded_file",
+    "mismatch_columns",
+    "email_values",
+    "sap_values",
+    "email_value",
+    "sap_value",
+    "email_source",
+    "sap_source",
+    "value_mismatch_columns",
+    "missing_field_columns",
+    "conflict_type",
+    "action",
+    "sap_conflict_type",
+}
+
 PIVOT_STYLE_MAP: dict[str, tuple[str, str]] = {
     "GREEN": ("#D1FAE5", "#065F46"),
     "RED": ("#FEE2E2", "#991B1B"),
     "YELLOW": ("#FEF3C7", "#92400E"),
     "ORANGE": ("#FFEDD5", "#9A3412"),
 }
+
+PIVOT_FAIL_TEXT_HEX = "#DC2626"
+
+_NUM_VALUE_RE = re.compile(r"^[+-]?(\d+(\.\d+)?|\.\d+)$")
+_DATE_VALUE_RE = re.compile(
+    r"^(\d{4}[-/]\d{1,2}[-/]\d{1,2}|\d{1,2}[-/.]\d{1,2}[-/.]\d{2,4})$"
+)
+
+
+def _is_number_or_date_str(val: str) -> bool:
+    s = clean_str(val).replace(",", "")
+    if not s:
+        return True
+    if _NUM_VALUE_RE.fullmatch(s):
+        return True
+    if _DATE_VALUE_RE.fullmatch(s):
+        return True
+    return False
+
+
+def _is_center_aligned_column(col_name: str, sample_series: pd.Series | None = None) -> bool:
+    """Return True if column holds IDs, numbers, months, years, or dates."""
+    norm = normalize_col_name(col_name)
+    if norm in CENTER_ALIGN_COLUMNS:
+        return True
+    if norm in LEFT_TEXT_COLUMNS:
+        return False
+    if sample_series is not None and not sample_series.empty:
+        non_empty = [clean_str(v) for v in sample_series.iloc[:200].tolist() if clean_str(v) != ""]
+        if non_empty and all(_is_number_or_date_str(v) for v in non_empty):
+            return True
+    return False
+
+
+def _sort_df_by_admission_year(df: pd.DataFrame) -> pd.DataFrame:
+    """Sort DataFrame descending by admission_year (2025 -> 2019, blanks last) when column exists."""
+    if df.empty or len(df.columns) == 0:
+        return df
+    adm_col = next((c for c in df.columns if normalize_col_name(c) == "admission_year"), None)
+    if adm_col is None:
+        return df
+
+    work = df.copy()
+    work["__adm_sort_key__"] = work[adm_col].map(
+        lambda v: (-y if (y := parse_year(v)) > 0 else 10**9)
+    )
+    sort_cols = ["__adm_sort_key__"]
+    temp_cols = ["__adm_sort_key__"]
+
+    regn_col = next((c for c in df.columns if normalize_col_name(c) == "regn_no"), None)
+    if regn_col is not None:
+        work["__regn_sort_key__"] = work[regn_col].map(
+            lambda v: _natural_sort_key(norm_text(v, case_insensitive=True))
+        )
+        sort_cols.append("__regn_sort_key__")
+        temp_cols.append("__regn_sort_key__")
+
+    sem_col = next((c for c in df.columns if normalize_col_name(c) == "sem"), None)
+    if sem_col is not None:
+        work["__sem_sort_key__"] = work[sem_col].map(sem_sort_key)
+        sort_cols.append("__sem_sort_key__")
+        temp_cols.append("__sem_sort_key__")
+
+    work = work.sort_values(by=sort_cols, ascending=True, kind="mergesort")
+    return work.drop(columns=temp_cols).reset_index(drop=True)
 
 
 def infer_export_prefix(sap_filenames: Iterable[str]) -> str:
@@ -2561,13 +2739,15 @@ def build_dynamic_filenames(
     sap_filenames: Iterable[str],
     result_filter: str = "ALL",
     abc_filter: str = "ALL",
+    year_filter: str = "ALL",
     today_str: str | None = None,
 ) -> tuple[str, str, str]:
     """Return (pure_csv_name, pure_xlsx_name, report_xlsx_name) with date stamp."""
     prefix = infer_export_prefix(sap_filenames)
     date_tag = today_str or dt.date.today().strftime("%Y-%m-%d")
     abc_tag = "" if abc_filter == "ALL" else f"_{abc_filter}"
-    pure_base = f"{prefix}_Pure_Pending_{result_filter}{abc_tag}_{date_tag}"
+    yr_tag = "" if year_filter == "ALL" else f"_YR{year_filter}"
+    pure_base = f"{prefix}_Pure_Pending_{result_filter}{abc_tag}{yr_tag}_{date_tag}"
     report_name = f"{prefix}_DigiLocker_Report_{date_tag}.xlsx"
     return (f"{pure_base}.csv", f"{pure_base}.xlsx", report_name)
 
@@ -2623,7 +2803,7 @@ def prepare_m_status_sap_export(
         for col in m_df.columns:
             m_df[col] = m_df[col].map(clean_str)
 
-    return m_df.reset_index(drop=True)
+    return _sort_df_by_admission_year(m_df.reset_index(drop=True))
 
 
 def filter_pending_sap(
@@ -2638,8 +2818,9 @@ def filter_pending_sap(
     include_abc_only_updates: bool = False,
     drop_internal_cols: bool = True,
     trim_whitespace: bool = True,
+    year_filter: str = "ALL",
 ) -> pd.DataFrame:
-    """Filter, backfill, stamp M-status, sanitize, and export exact SAP columns."""
+    """Filter, backfill, stamp M-status, sanitize, sort by admission_year, and export SAP columns."""
     df = result.pure_pending_sap_df.copy()
 
     if result_filter == "PASS_ONLY":
@@ -2681,6 +2862,13 @@ def filter_pending_sap(
     if extra_frames:
         out = pd.concat([out] + extra_frames, ignore_index=True)
 
+    sap_year_col = result.sap_col_map.get("year")
+    if year_filter != "ALL" and sap_year_col and sap_year_col in out.columns and not out.empty:
+        if year_filter == "BLANK":
+            out = out[out[sap_year_col].map(lambda v: parse_year(v) == 0)]
+        else:
+            out = out[out[sap_year_col].map(lambda v: norm_numeric(v) == year_filter)]
+
     if drop_internal_cols:
         keep_cols = [c for c in out.columns if normalize_col_name(c) not in INTERNAL_MERGE_COLUMNS]
         out = out[keep_cols]
@@ -2689,7 +2877,7 @@ def filter_pending_sap(
         for col in out.columns:
             out[col] = out[col].map(clean_str)
 
-    return out.reset_index(drop=True)
+    return _sort_df_by_admission_year(out.reset_index(drop=True))
 
 
 def build_pure_pending_csv(export_df: pd.DataFrame) -> bytes:
@@ -2705,22 +2893,123 @@ def _apply_xlsxwriter_sheet(
     text_fmt: Any,
     max_width: int = 42,
 ) -> None:
-    safe_df = df.copy()
+    safe_df = _sort_df_by_admission_year(df.copy())
     if safe_df.empty:
         safe_df = pd.DataFrame({"Status": ["No records found in this category."]})
-    safe_df.to_excel(writer, sheet_name=sheet_name, index=False, startrow=1, header=False)
-    ws = writer.sheets[sheet_name]
+
+    wb = writer.book
+    ws = wb.add_worksheet(sheet_name)
+    writer.sheets[sheet_name] = ws
     ws.freeze_panes(1, 0)
     ws.hide_gridlines(2)
-    ws.autofilter(0, 0, max(len(safe_df), 1), max(len(safe_df.columns) - 1, 0))
+    cols = list(safe_df.columns)
+    ws.autofilter(0, 0, max(len(safe_df), 1), max(len(cols) - 1, 0))
 
-    for col_idx, col_name in enumerate(safe_df.columns):
-        ws.write(0, col_idx, str(col_name), header_fmt)
+    hdr_center_fmt = wb.add_format(
+        {
+            "bold": True,
+            "bg_color": "#1E3A5F",
+            "font_color": "#FFFFFF",
+            "border": 1,
+            "border_color": "#1E3A5F",
+            "align": "center",
+            "valign": "vcenter",
+            "text_wrap": True,
+        }
+    )
+    hdr_left_fmt = wb.add_format(
+        {
+            "bold": True,
+            "bg_color": "#1E3A5F",
+            "font_color": "#FFFFFF",
+            "border": 1,
+            "border_color": "#1E3A5F",
+            "align": "left",
+            "valign": "vcenter",
+            "text_wrap": True,
+        }
+    )
+    left_wrap_fmt = wb.add_format(
+        {
+            "align": "left",
+            "valign": "vcenter",
+            "text_wrap": True,
+            "border": 1,
+            "border_color": "#D1D5DB",
+        }
+    )
+    center_wrap_fmt = wb.add_format(
+        {
+            "align": "center",
+            "valign": "vcenter",
+            "text_wrap": True,
+            "border": 1,
+            "border_color": "#D1D5DB",
+        }
+    )
+    id_center_wrap_fmt = wb.add_format(
+        {
+            "num_format": "@",
+            "align": "center",
+            "valign": "vcenter",
+            "text_wrap": True,
+            "border": 1,
+            "border_color": "#D1D5DB",
+        }
+    )
+    id_left_wrap_fmt = wb.add_format(
+        {
+            "num_format": "@",
+            "align": "left",
+            "valign": "vcenter",
+            "text_wrap": True,
+            "border": 1,
+            "border_color": "#D1D5DB",
+        }
+    )
+
+    col_is_center = [
+        _is_center_aligned_column(c, safe_df.iloc[:, idx]) for idx, c in enumerate(cols)
+    ]
+    col_is_text_id = [normalize_col_name(c) in EXPORT_TEXT_ID_COLUMNS for c in cols]
+
+    for col_idx, col_name in enumerate(cols):
+        ws.write(
+            0,
+            col_idx,
+            str(col_name),
+            hdr_center_fmt if col_is_center[col_idx] else hdr_left_fmt,
+        )
+
+    col_lists = [safe_df[c].tolist() for c in cols]
+    for r_zero, row_vals in enumerate(zip(*col_lists)):
+        r_excel = r_zero + 1
+        for c_idx, raw_val in enumerate(row_vals):
+            is_center = col_is_center[c_idx]
+            is_id = col_is_text_id[c_idx]
+            if is_id and is_center:
+                cell_fmt = id_center_wrap_fmt
+            elif is_id:
+                cell_fmt = id_left_wrap_fmt
+            elif is_center:
+                cell_fmt = center_wrap_fmt
+            else:
+                cell_fmt = left_wrap_fmt
+
+            if isinstance(raw_val, (int, float)) and not isinstance(raw_val, bool) and not is_id:
+                if pd.isna(raw_val):
+                    ws.write_string(r_excel, c_idx, "", cell_fmt)
+                else:
+                    ws.write_number(r_excel, c_idx, raw_val, cell_fmt)
+            else:
+                ws.write_string(r_excel, c_idx, clean_str(raw_val), cell_fmt)
+
+    for col_idx, col_name in enumerate(cols):
         sample_vals = safe_df.iloc[:200, col_idx].astype(str).tolist()
         max_len = max([len(str(col_name))] + [len(v) for v in sample_vals], default=10)
-        col_cap = 80 if str(col_name) == "Remark" else max_width
+        col_cap = 75 if str(col_name) == "Remark" else max_width
         width = min(max(max_len + 3, 12), col_cap)
-        if normalize_col_name(col_name) in EXPORT_TEXT_ID_COLUMNS:
+        if col_is_text_id[col_idx]:
             ws.set_column(col_idx, col_idx, width, text_fmt)
         else:
             ws.set_column(col_idx, col_idx, width)
@@ -2732,7 +3021,7 @@ def _apply_openpyxl_sheet(
     sheet_name: str,
     max_width: int = 42,
 ) -> None:
-    safe_df = df.copy()
+    safe_df = _sort_df_by_admission_year(df.copy())
     if safe_df.empty:
         safe_df = pd.DataFrame({"Status": ["No records found in this category."]})
     safe_df.to_excel(writer, sheet_name=sheet_name, index=False)
@@ -2744,18 +3033,94 @@ def _apply_openpyxl_sheet(
 
     hdr_fill = PatternFill(start_color="1E3A5F", end_color="1E3A5F", fill_type="solid")
     hdr_font = Font(bold=True, color="FFFFFF")
+    thin_side = Side(style="thin", color="D1D5DB")
+    hdr_side = Side(style="thin", color="1E3A5F")
+    data_border = Border(left=thin_side, right=thin_side, top=thin_side, bottom=thin_side)
+    hdr_border = Border(left=hdr_side, right=hdr_side, top=hdr_side, bottom=hdr_side)
+
+    align_center = Alignment(horizontal="center", vertical="center", wrap_text=True)
+    align_left = Alignment(horizontal="left", vertical="center", wrap_text=True)
+
     max_row = len(safe_df) + 1
     for col_idx, col_name in enumerate(safe_df.columns, start=1):
-        cell = ws.cell(row=1, column=col_idx)
-        cell.fill = hdr_fill
-        cell.font = hdr_font
-        if normalize_col_name(col_name) in EXPORT_TEXT_ID_COLUMNS:
-            for r_i in range(2, max_row + 1):
-                ws.cell(row=r_i, column=col_idx).number_format = "@"
+        is_center = _is_center_aligned_column(col_name, safe_df.iloc[:, col_idx - 1])
+        is_id = normalize_col_name(col_name) in EXPORT_TEXT_ID_COLUMNS
+        cell_align = align_center if is_center else align_left
+
+        hcell = ws.cell(row=1, column=col_idx)
+        hcell.fill = hdr_fill
+        hcell.font = hdr_font
+        hcell.alignment = cell_align
+        hcell.border = hdr_border
+
+        for r_i in range(2, max_row + 1):
+            dcell = ws.cell(row=r_i, column=col_idx)
+            dcell.alignment = cell_align
+            dcell.border = data_border
+            if is_id:
+                dcell.number_format = "@"
+
         sample_vals = safe_df.iloc[:200, col_idx - 1].astype(str).tolist()
         max_len = max([len(str(col_name))] + [len(v) for v in sample_vals], default=10)
-        col_cap = 80 if str(col_name) == "Remark" else max_width
+        col_cap = 75 if str(col_name) == "Remark" else max_width
         ws.column_dimensions[get_column_letter(col_idx)].width = min(max(max_len + 3, 12), col_cap)
+
+
+def _write_pivot_rich_cell_xlsxwriter(
+    ws: Any,
+    r_excel: int,
+    c_idx: int,
+    sval: str,
+    base_cell_fmt: Any,
+    fail_cell_fmt: Any,
+    normal_font_fmt: Any,
+    red_font_fmt: Any,
+) -> None:
+    """Write a Student_Pivot_Status semester cell, coloring failed [F] Month-Year pairs red."""
+    if "[F]" not in sval:
+        ws.write_string(r_excel, c_idx, sval, base_cell_fmt)
+        return
+
+    lines = sval.split("\n")
+    if all("[F]" in line for line in lines if line.strip()):
+        ws.write_string(r_excel, c_idx, sval, fail_cell_fmt)
+        return
+
+    # Mixed passed + failed attempts across wrapped lines: color failed Month-Year segments red
+    tokens: list[tuple[bool, str]] = []
+    for line_idx, line in enumerate(lines):
+        suffix = "\n" if line_idx < len(lines) - 1 else ""
+        if "[F]" in line:
+            leading = "(" if line.startswith("(") else ""
+            trailing = ")" if line.endswith(")") else ""
+            core = line[len(leading) : len(line) - len(trailing) if trailing else len(line)]
+            if leading:
+                tokens.append((False, leading))
+            tokens.append((True, core))
+            if trailing or suffix:
+                tokens.append((False, trailing + suffix))
+        else:
+            tokens.append((False, line + suffix))
+
+    merged: list[tuple[bool, str]] = []
+    for is_red, txt in tokens:
+        if not txt:
+            continue
+        if merged and merged[-1][0] == is_red:
+            merged[-1] = (is_red, merged[-1][1] + txt)
+        else:
+            merged.append((is_red, txt))
+
+    if len(merged) == 1:
+        ws.write_string(r_excel, c_idx, sval, fail_cell_fmt if merged[0][0] else base_cell_fmt)
+        return
+
+    rich_args: list[Any] = []
+    for is_red, txt in merged:
+        rich_args.append(red_font_fmt if is_red else normal_font_fmt)
+        rich_args.append(txt)
+    rich_args.append(base_cell_fmt)
+    ws.write_rich_string(r_excel, c_idx, *rich_args)
 
 
 def _write_pivot_sheet_xlsxwriter(
@@ -2767,9 +3132,10 @@ def _write_pivot_sheet_xlsxwriter(
     text_fmt: Any,
     max_width: int = 42,
 ) -> None:
-    """Write Student_Pivot_Status with cell-by-cell pastel colors, frozen Row 1, autofilter & text IDs."""
-    if pivot_df.empty:
-        _apply_xlsxwriter_sheet(writer, pivot_df, sheet_name, header_fmt, text_fmt, max_width=max_width)
+    """Write Student_Pivot_Status with pastel colors, red [F] text, width-12 Sem cols, borders & wrap."""
+    sorted_pivot = _sort_df_by_admission_year(pivot_df.copy())
+    if sorted_pivot.empty:
+        _apply_xlsxwriter_sheet(writer, sorted_pivot, sheet_name, header_fmt, text_fmt, max_width=max_width)
         return
 
     wb = writer.book
@@ -2778,14 +3144,107 @@ def _write_pivot_sheet_xlsxwriter(
     ws.freeze_panes(1, 0)
     ws.hide_gridlines(2)
 
-    cols = list(pivot_df.columns)
-    ws.autofilter(0, 0, len(pivot_df), len(cols) - 1)
+    cols = list(sorted_pivot.columns)
+    ws.autofilter(0, 0, len(sorted_pivot), len(cols) - 1)
+
+    hdr_center_fmt = wb.add_format(
+        {
+            "bold": True,
+            "bg_color": "#1E3A5F",
+            "font_color": "#FFFFFF",
+            "border": 1,
+            "border_color": "#1E3A5F",
+            "align": "center",
+            "valign": "vcenter",
+            "text_wrap": True,
+        }
+    )
+    hdr_left_fmt = wb.add_format(
+        {
+            "bold": True,
+            "bg_color": "#1E3A5F",
+            "font_color": "#FFFFFF",
+            "border": 1,
+            "border_color": "#1E3A5F",
+            "align": "left",
+            "valign": "vcenter",
+            "text_wrap": True,
+        }
+    )
 
     status_fmts = {
-        code: wb.add_format({"bg_color": bg, "font_color": fg, "align": "center", "valign": "vcenter"})
+        code: wb.add_format(
+            {
+                "bg_color": bg,
+                "font_color": fg,
+                "align": "center",
+                "valign": "vcenter",
+                "text_wrap": True,
+                "border": 1,
+                "border_color": "#D1D5DB",
+            }
+        )
         for code, (bg, fg) in PIVOT_STYLE_MAP.items()
     }
-    center_fmt = wb.add_format({"align": "center", "valign": "vcenter"})
+    fail_status_fmts = {
+        code: wb.add_format(
+            {
+                "bg_color": bg,
+                "font_color": PIVOT_FAIL_TEXT_HEX,
+                "align": "center",
+                "valign": "vcenter",
+                "text_wrap": True,
+                "border": 1,
+                "border_color": "#D1D5DB",
+            }
+        )
+        for code, (bg, _) in PIVOT_STYLE_MAP.items()
+    }
+    normal_font_fmts = {
+        code: wb.add_format({"font_color": fg})
+        for code, (_, fg) in PIVOT_STYLE_MAP.items()
+    }
+    default_normal_font = wb.add_format({"font_color": "#111827"})
+    red_font_fmt = wb.add_format({"font_color": PIVOT_FAIL_TEXT_HEX})
+
+    center_wrap_fmt = wb.add_format(
+        {
+            "align": "center",
+            "valign": "vcenter",
+            "text_wrap": True,
+            "border": 1,
+            "border_color": "#D1D5DB",
+        }
+    )
+    center_fail_wrap_fmt = wb.add_format(
+        {
+            "font_color": PIVOT_FAIL_TEXT_HEX,
+            "align": "center",
+            "valign": "vcenter",
+            "text_wrap": True,
+            "border": 1,
+            "border_color": "#D1D5DB",
+        }
+    )
+    left_wrap_fmt = wb.add_format(
+        {
+            "align": "left",
+            "valign": "vcenter",
+            "text_wrap": True,
+            "border": 1,
+            "border_color": "#D1D5DB",
+        }
+    )
+    id_center_wrap_fmt = wb.add_format(
+        {
+            "num_format": "@",
+            "align": "center",
+            "valign": "vcenter",
+            "text_wrap": True,
+            "border": 1,
+            "border_color": "#D1D5DB",
+        }
+    )
 
     identity_or_remark = {
         "regn_no",
@@ -2797,12 +3256,16 @@ def _write_pivot_sheet_xlsxwriter(
     }
     sem_col_indices = {i: c for i, c in enumerate(cols) if c not in identity_or_remark}
     id_col_indices = {i for i, c in enumerate(cols) if normalize_col_name(c) in EXPORT_TEXT_ID_COLUMNS}
+    center_identity_indices = {
+        i for i, c in enumerate(cols) if c in {"regn_no", "admission_year", "abc_account_id"}
+    }
     regn_idx = cols.index("regn_no") if "regn_no" in cols else 0
 
     for col_idx, col_name in enumerate(cols):
-        ws.write(0, col_idx, str(col_name), header_fmt)
+        is_hdr_center = (col_idx in sem_col_indices) or (col_idx in center_identity_indices)
+        ws.write(0, col_idx, str(col_name), hdr_center_fmt if is_hdr_center else hdr_left_fmt)
 
-    col_lists = [pivot_df[c].tolist() for c in cols]
+    col_lists = [sorted_pivot[c].tolist() for c in cols]
     for r_zero, row_vals in enumerate(zip(*col_lists)):
         r_excel = r_zero + 1
         regn_val = clean_str(row_vals[regn_idx])
@@ -2813,22 +3276,33 @@ def _write_pivot_sheet_xlsxwriter(
                 st_code = cell_status.get(
                     (regn_val, scol), cell_status.get((r_zero, scol), "EMPTY")
                 )
-                fmt = status_fmts.get(st_code)
-                if fmt is not None:
-                    ws.write_string(r_excel, c_idx, sval, fmt)
-                elif sval == "-":
-                    ws.write_string(r_excel, c_idx, sval, center_fmt)
-                else:
-                    ws.write_string(r_excel, c_idx, sval)
+                base_fmt = status_fmts.get(st_code, center_wrap_fmt)
+                fail_fmt = fail_status_fmts.get(st_code, center_fail_wrap_fmt)
+                norm_f = normal_font_fmts.get(st_code, default_normal_font)
+                _write_pivot_rich_cell_xlsxwriter(
+                    ws,
+                    r_excel,
+                    c_idx,
+                    sval,
+                    base_fmt,
+                    fail_fmt,
+                    norm_f,
+                    red_font_fmt,
+                )
             elif c_idx in id_col_indices:
-                ws.write_string(r_excel, c_idx, sval, text_fmt)
+                ws.write_string(r_excel, c_idx, sval, id_center_wrap_fmt)
+            elif c_idx in center_identity_indices:
+                ws.write_string(r_excel, c_idx, sval, center_wrap_fmt)
             else:
-                ws.write_string(r_excel, c_idx, sval)
+                ws.write_string(r_excel, c_idx, sval, left_wrap_fmt)
 
     for col_idx, col_name in enumerate(cols):
-        sample_vals = pivot_df.iloc[:200, col_idx].astype(str).tolist()
+        if col_idx in sem_col_indices:
+            ws.set_column(col_idx, col_idx, 12)
+            continue
+        sample_vals = sorted_pivot.iloc[:200, col_idx].astype(str).tolist()
         max_len = max([len(str(col_name))] + [len(v) for v in sample_vals], default=10)
-        col_cap = 80 if str(col_name) == "Remark" else max_width
+        col_cap = 75 if str(col_name) == "Remark" else max_width
         width = min(max(max_len + 3, 12), col_cap)
         if col_idx in id_col_indices:
             ws.set_column(col_idx, col_idx, width, text_fmt)
@@ -2843,13 +3317,14 @@ def _write_pivot_sheet_openpyxl(
     sheet_name: str,
     max_width: int = 42,
 ) -> None:
-    """Write Student_Pivot_Status via openpyxl with cell-by-cell pastel colors and text IDs."""
-    _apply_openpyxl_sheet(writer, pivot_df, sheet_name, max_width=max_width)
-    if pivot_df.empty:
+    """Write Student_Pivot_Status via openpyxl with pastel colors, red [F] text, width 12 & borders."""
+    sorted_pivot = _sort_df_by_admission_year(pivot_df.copy())
+    _apply_openpyxl_sheet(writer, sorted_pivot, sheet_name, max_width=max_width)
+    if sorted_pivot.empty:
         return
 
     ws = writer.sheets[sheet_name]
-    cols = list(pivot_df.columns)
+    cols = list(sorted_pivot.columns)
     identity_or_remark = {
         "regn_no",
         "cname",
@@ -2859,7 +3334,7 @@ def _write_pivot_sheet_openpyxl(
         "Remark",
     }
     sem_col_map = {c: i + 1 for i, c in enumerate(cols) if c not in identity_or_remark}
-    regn_vals = pivot_df["regn_no"].tolist() if "regn_no" in cols else [""] * len(pivot_df)
+    regn_vals = sorted_pivot["regn_no"].tolist() if "regn_no" in cols else [""] * len(sorted_pivot)
 
     fills = {
         code: PatternFill(start_color=bg.lstrip("#"), end_color=bg.lstrip("#"), fill_type="solid")
@@ -2869,16 +3344,25 @@ def _write_pivot_sheet_openpyxl(
         code: Font(color=fg.lstrip("#"))
         for code, (_, fg) in PIVOT_STYLE_MAP.items()
     }
+    fail_font = Font(color=PIVOT_FAIL_TEXT_HEX.lstrip("#"))
+    center_wrap_align = Alignment(horizontal="center", vertical="center", wrap_text=True)
+
+    for scol, col_excel in sem_col_map.items():
+        ws.cell(row=1, column=col_excel).alignment = center_wrap_align
+        ws.column_dimensions[get_column_letter(col_excel)].width = 12
 
     for r_zero, regn_raw in enumerate(regn_vals):
         r_excel = r_zero + 2
         regn_val = clean_str(regn_raw)
         for scol, col_excel in sem_col_map.items():
             st_code = cell_status.get((regn_val, scol), cell_status.get((r_zero, scol), "EMPTY"))
+            cell = ws.cell(row=r_excel, column=col_excel)
+            cell.alignment = center_wrap_align
             if st_code in fills:
-                cell = ws.cell(row=r_excel, column=col_excel)
                 cell.fill = fills[st_code]
                 cell.font = fonts[st_code]
+            if "[F]" in clean_str(cell.value):
+                cell.font = fail_font
 
 
 def build_student_pivot_excel(
@@ -2910,6 +3394,7 @@ def build_student_pivot_excel(
                     "border": 1,
                     "align": "left",
                     "valign": "vcenter",
+                    "text_wrap": True,
                 }
             )
             txt_fmt = wb.add_format({"num_format": "@"})
@@ -2945,6 +3430,7 @@ def build_single_sheet_excel(df: pd.DataFrame, sheet_name: str = "Sheet1") -> by
                     "border": 1,
                     "align": "left",
                     "valign": "vcenter",
+                    "text_wrap": True,
                 }
             )
             txt_fmt = wb.add_format({"num_format": "@"})
@@ -2967,6 +3453,7 @@ def build_pure_pending_excel(
     include_abc_only_updates: bool = False,
     drop_internal_cols: bool = True,
     trim_whitespace: bool = True,
+    year_filter: str = "ALL",
 ) -> bytes:
     """Export pure pending SAP records in text-safe Excel preserving exact SAP layout."""
     export_df = filter_pending_sap(
@@ -2979,6 +3466,7 @@ def build_pure_pending_excel(
         include_abc_only_updates=include_abc_only_updates,
         drop_internal_cols=drop_internal_cols,
         trim_whitespace=trim_whitespace,
+        year_filter=year_filter,
     )
     return build_single_sheet_excel(export_df, sheet_name="Sheet1")
 
@@ -2994,8 +3482,20 @@ def _apply_conditional_badges(
         return
     col_idx = list(df.columns).index(col_name)
     n_rows = len(df)
+    is_center = _is_center_aligned_column(col_name, df.iloc[:, col_idx])
     for val, bg, fg in rules:
-        fmt = wb.add_format({"bg_color": bg, "font_color": fg, "bold": True})
+        fmt = wb.add_format(
+            {
+                "bg_color": bg,
+                "font_color": fg,
+                "bold": True,
+                "border": 1,
+                "border_color": "#D1D5DB",
+                "align": "center" if is_center else "left",
+                "valign": "vcenter",
+                "text_wrap": True,
+            }
+        )
         ws.conditional_format(
             1,
             col_idx,
@@ -3062,22 +3562,27 @@ def build_reconciliation_report_excel(result: ReconciliationResult) -> bytes:
     if not pending_preview_cols:
         pending_preview_cols = result.sap_original_columns[:12]
 
-    pending_summary_df = result.pure_pending_sap_df[
-        pending_preview_cols
-        + ["__abc_readiness__", "__recovered_abc_id__", "__had_sap_conflict__", "__sap_conflict_type__"]
-    ].rename(
-        columns={
-            "__abc_readiness__": "ABC_READINESS",
-            "__recovered_abc_id__": "RECOVERED_ABC_ID",
-            "__had_sap_conflict__": "HAD_SAP_CONFLICT",
-            "__sap_conflict_type__": "SAP_CONFLICT_TYPE",
-        }
+    pending_summary_df = _sort_df_by_admission_year(
+        result.pure_pending_sap_df[
+            pending_preview_cols
+            + ["__abc_readiness__", "__recovered_abc_id__", "__had_sap_conflict__", "__sap_conflict_type__"]
+        ].rename(
+            columns={
+                "__abc_readiness__": "ABC_READINESS",
+                "__recovered_abc_id__": "RECOVERED_ABC_ID",
+                "__had_sap_conflict__": "HAD_SAP_CONFLICT",
+                "__sap_conflict_type__": "SAP_CONFLICT_TYPE",
+            }
+        )
     )
+
+    sorted_student_report_df = _sort_df_by_admission_year(result.student_report_df)
+    sorted_student_pivot_df = _sort_df_by_admission_year(result.student_pivot_df)
 
     sheets: list[tuple[str, pd.DataFrame]] = [
         ("Executive_Summary", summary_df),
-        ("Student_Wise_Report", result.student_report_df),
-        ("Student_Pivot_Status", result.student_pivot_df),
+        ("Student_Wise_Report", sorted_student_report_df),
+        ("Student_Pivot_Status", sorted_student_pivot_df),
         ("Pending_Upload_Summary", pending_summary_df),
         ("ABC_Backfill_Audit", result.abc_backfill_audit_df),
         ("SAP_Duplicates_Conflicts", result.sap_conflicts_df),
@@ -3119,6 +3624,7 @@ def build_reconciliation_report_excel(result: ReconciliationResult) -> bytes:
                     "border": 1,
                     "align": "left",
                     "valign": "vcenter",
+                    "text_wrap": True,
                 }
             )
             text_fmt = wb.add_format({"num_format": "@"})
@@ -3139,7 +3645,7 @@ def build_reconciliation_report_excel(result: ReconciliationResult) -> bytes:
             _apply_conditional_badges(
                 wb,
                 writer.sheets["Student_Wise_Report"],
-                result.student_report_df,
+                sorted_student_report_df,
                 "Overall_Status",
                 [
                     ("Complete", "#D1FAE5", "#065F46"),
@@ -3511,6 +4017,44 @@ def _render_overview_tab(
                 key="dl_recon_exp_trim_ws",
             )
 
+            sap_year_col = res.sap_col_map.get("year")
+            available_years_int: set[int] = set()
+            has_blank_year = False
+            if sap_year_col:
+                year_series_list = [res.pure_pending_sap_df[sap_year_col]]
+                if include_upgrades and sap_year_col in res.fail_to_pass_raw_sap_df.columns:
+                    year_series_list.append(res.fail_to_pass_raw_sap_df[sap_year_col])
+                if include_pass_corr and sap_year_col in res.pass_corrections_raw_sap_df.columns:
+                    year_series_list.append(res.pass_corrections_raw_sap_df[sap_year_col])
+                if include_abc_only and sap_year_col in res.abc_only_updates_raw_sap_df.columns:
+                    year_series_list.append(res.abc_only_updates_raw_sap_df[sap_year_col])
+                for ys in year_series_list:
+                    for raw_y in ys.tolist():
+                        yi = parse_year(raw_y)
+                        if yi > 0:
+                            available_years_int.add(yi)
+                        else:
+                            has_blank_year = True
+
+            year_dropdown_options = ["All Years"] + [
+                str(y) for y in sorted(available_years_int, reverse=True)
+            ]
+            if has_blank_year:
+                year_dropdown_options.append("Blank / Unspecified")
+
+            selected_year_label = st.selectbox(
+                "Exam Year (YEAR — Column P)",
+                options=year_dropdown_options,
+                index=0,
+                key="dl_recon_exp_year",
+            )
+            if selected_year_label == "All Years":
+                year_filter_code = "ALL"
+            elif selected_year_label == "Blank / Unspecified":
+                year_filter_code = "BLANK"
+            else:
+                year_filter_code = selected_year_label
+
             export_df = filter_pending_sap(
                 res,
                 result_filter=result_filter_code,
@@ -3521,9 +4065,13 @@ def _render_overview_tab(
                 include_abc_only_updates=include_abc_only,
                 drop_internal_cols=drop_internal_cols,
                 trim_whitespace=trim_ws,
+                year_filter=year_filter_code,
             )
             pure_csv_name, pure_xlsx_name, report_xlsx_name = build_dynamic_filenames(
-                sap_filenames, result_filter=result_filter_code, abc_filter=abc_filter_code
+                sap_filenames,
+                result_filter=result_filter_code,
+                abc_filter=abc_filter_code,
+                year_filter=year_filter_code,
             )
 
             st.info(
@@ -3531,7 +4079,7 @@ def _render_overview_tab(
             )
 
             pure_cache_key = (
-                f"{result_filter_code}|{abc_filter_code}|{auto_backfill}|"
+                f"{result_filter_code}|{abc_filter_code}|{year_filter_code}|{auto_backfill}|"
                 f"{include_upgrades}|{include_pass_corr}|{include_abc_only}|{drop_internal_cols}|{trim_ws}"
             )
             cache_dict = st.session_state.setdefault("dl_recon_pure_cache", {})
@@ -3877,9 +4425,14 @@ def _style_pivot_preview(df: pd.DataFrame, cell_status: dict[tuple[str, str], st
         regn_val = clean_str(regn_raw)
         for scol in sem_cols:
             st_code = cell_status.get((regn_val, scol), "EMPTY")
+            cell_txt = clean_str(df.at[idx, scol])
+            has_fail = "[F]" in cell_txt
             if st_code in PIVOT_STYLE_MAP:
                 bg, fg = PIVOT_STYLE_MAP[st_code]
-                styles.at[idx, scol] = f"background-color: {bg}; color: {fg};"
+                text_color = PIVOT_FAIL_TEXT_HEX if has_fail else fg
+                styles.at[idx, scol] = f"background-color: {bg}; color: {text_color};"
+            elif has_fail:
+                styles.at[idx, scol] = f"color: {PIVOT_FAIL_TEXT_HEX};"
     return styles
 
 
@@ -3956,7 +4509,7 @@ def _render_student_report_tab(res: ReconciliationResult) -> None:
 
         st.caption(
             "Color legend: **Green** = Uploaded OK | **Red** = Wrong/Outdated Data in DigiLocker | "
-            "**Yellow** = Pending in SAP | **Orange** = Email-Only | `-` = Not applicable"
+            "**Yellow** = Pending in SAP | **Orange** = Email-Only | **Red `[F]` text** = Failed attempt | `-` = Not applicable"
         )
         preview_limit = 500
         st.caption(
@@ -4111,7 +4664,7 @@ This tool compares your college's **SAP Exam Data** against the **DigiLocker Ema
 - 🟨 **Pastel Yellow (`#FEF3C7`):** Pending in SAP — available in SAP, not yet uploaded to DigiLocker.
 - 🟧 **Pastel Orange (`#FFEDD5`):** Email-Only — present in DigiLocker Email Data, missing from the uploaded SAP files.
 - **Uncolored (`-`):** No record for that semester in either file.
-- *Note:* When a student has multiple attempts for a semester (e.g., ATKT), the canonical/latest attempt is shown first, with earlier attempts in brackets — e.g. `MAR 2026 (DEC 2025, MAY 2025)`.
+- **Red `[F]` Tag & Remark Prefix:** Any semester attempt where the student failed is marked with `[F]` in red text (e.g., `JAN 2023 [F]` or `MAR 2026` with `(DEC 2025 [F])` wrapped underneath). If a student's APAAR / ABC ID is blank or dummy/invalid, `APAAR Id not available.` or `APAAR Id invalid/dummy.` appears at the start of the **Remark** column.
 
 ---
 
