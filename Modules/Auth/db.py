@@ -25,6 +25,9 @@ DEFAULT_ADMIN_EMAIL = "ajay.shelar@svkm.ac.in"
 SVKM_EMAIL_RE = re.compile(r"^[a-z0-9._%+-]+@svkm\.ac\.in$")
 IST_TZ = timezone(timedelta(hours=5, minutes=30))
 PBKDF2_ITERATIONS = 260_000
+DEFAULT_LOGIN_LOG_RETENTION_DAYS = 180
+MIN_RETENTION_DAYS = 1
+MAX_RETENTION_DAYS = 3650
 
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 DEFAULT_SQLITE_PATH = os.path.join(PROJECT_ROOT, "data", "exam_suite.db")
@@ -215,12 +218,17 @@ class _FirestoreBackend:
         _, doc_ref = self._db.collection("login_logs").add(entry)
         return str(doc_ref.id)
 
-    def list_login_logs(self, limit: int = 500) -> List[Dict[str, Any]]:
-        query = (
-            self._db.collection("login_logs")
-            .order_by("logged_at", direction=self._firestore.Query.DESCENDING)
-            .limit(limit)
-        )
+    def list_login_logs(
+        self, limit: int = 500, min_logged_at: Optional[str] = None
+    ) -> List[Dict[str, Any]]:
+        col = self._db.collection("login_logs")
+        if min_logged_at:
+            flt = self._field_filter("logged_at", ">=", min_logged_at)
+            query = (
+                col.where(filter=flt) if flt is not None else col.where("logged_at", ">=", min_logged_at)
+            ).order_by("logged_at", direction=self._firestore.Query.DESCENDING).limit(limit)
+        else:
+            query = col.order_by("logged_at", direction=self._firestore.Query.DESCENDING).limit(limit)
         rows = []
         for doc in query.stream():
             d = doc.to_dict() or {}
@@ -228,14 +236,57 @@ class _FirestoreBackend:
             rows.append(d)
         return rows
 
+    def _delete_query_in_batches(self, query_factory, batch_size: int = 400) -> int:
+        total_deleted = 0
+        while True:
+            docs = list(query_factory(batch_size).stream())
+            if not docs:
+                break
+            batch = self._db.batch()
+            for doc in docs:
+                batch.delete(doc.reference)
+            batch.commit()
+            total_deleted += len(docs)
+            if len(docs) < batch_size:
+                break
+        return total_deleted
+
+    def delete_login_logs_before(self, cutoff_iso: str) -> int:
+        col = self._db.collection("login_logs")
+
+        def _q(bs: int):
+            flt = self._field_filter("logged_at", "<", cutoff_iso)
+            base = col.where(filter=flt) if flt is not None else col.where("logged_at", "<", cutoff_iso)
+            return base.limit(bs)
+
+        return self._delete_query_in_batches(_q)
+
+    def delete_all_login_logs(self) -> int:
+        col = self._db.collection("login_logs")
+        return self._delete_query_in_batches(lambda bs: col.limit(bs))
+
+    def delete_all_tool_usage_logs(self) -> int:
+        col = self._db.collection("tool_usage_logs")
+        return self._delete_query_in_batches(lambda bs: col.limit(bs))
+
+    def get_setting(self, key: str) -> Optional[Dict[str, Any]]:
+        doc = self._db.collection("app_settings").document(key).get()
+        return (doc.to_dict() or {}) if doc.exists else None
+
+    def set_setting(self, key: str, data: Dict[str, Any]) -> None:
+        self._db.collection("app_settings").document(key).set(data, merge=True)
+
     def add_tool_usage_log(self, entry: Dict[str, Any]) -> str:
         _, doc_ref = self._db.collection("tool_usage_logs").add(entry)
         return str(doc_ref.id)
 
-    def update_tool_usage_activity(self, log_id: str, last_active_at: str) -> None:
-        self._db.collection("tool_usage_logs").document(str(log_id)).update(
-            {"last_active_at": last_active_at}
-        )
+    def update_tool_usage_activity(
+        self, log_id: str, last_active_at: str, actions: Optional[str] = None
+    ) -> None:
+        fields: Dict[str, Any] = {"last_active_at": last_active_at}
+        if actions is not None:
+            fields["actions"] = actions
+        self._db.collection("tool_usage_logs").document(str(log_id)).update(fields)
 
     def list_tool_usage_logs(self, limit: int = 500) -> List[Dict[str, Any]]:
         query = (
@@ -324,8 +375,14 @@ class _SQLiteBackend:
                     user_email TEXT NOT NULL,
                     user_name TEXT NOT NULL DEFAULT '',
                     tool_name TEXT NOT NULL,
+                    actions TEXT NOT NULL DEFAULT '',
                     entered_at TEXT NOT NULL,
                     last_active_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS app_settings (
+                    key TEXT PRIMARY KEY,
+                    value_json TEXT NOT NULL
                 );
 
                 CREATE TABLE IF NOT EXISTS tool_comments (
@@ -343,6 +400,15 @@ class _SQLiteBackend:
                 """
             )
             self._conn.commit()
+            cols = {
+                r["name"]
+                for r in self._conn.execute("PRAGMA table_info(tool_usage_logs)").fetchall()
+            }
+            if "actions" not in cols:
+                self._conn.execute(
+                    "ALTER TABLE tool_usage_logs ADD COLUMN actions TEXT NOT NULL DEFAULT ''"
+                )
+                self._conn.commit()
 
     def get_user(self, email: str) -> Optional[Dict[str, Any]]:
         with self._lock:
@@ -415,11 +481,19 @@ class _SQLiteBackend:
             self._conn.commit()
             return str(cur.lastrowid)
 
-    def list_login_logs(self, limit: int = 500) -> List[Dict[str, Any]]:
+    def list_login_logs(
+        self, limit: int = 500, min_logged_at: Optional[str] = None
+    ) -> List[Dict[str, Any]]:
         with self._lock:
-            rows = self._conn.execute(
-                "SELECT * FROM login_logs ORDER BY logged_at DESC, id DESC LIMIT ?", (limit,)
-            ).fetchall()
+            if min_logged_at:
+                rows = self._conn.execute(
+                    "SELECT * FROM login_logs WHERE logged_at >= ? ORDER BY logged_at DESC, id DESC LIMIT ?",
+                    (min_logged_at, limit),
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    "SELECT * FROM login_logs ORDER BY logged_at DESC, id DESC LIMIT ?", (limit,)
+                ).fetchall()
             out = []
             for r in rows:
                 d = dict(r)
@@ -427,18 +501,62 @@ class _SQLiteBackend:
                 out.append(d)
             return out
 
+    def delete_login_logs_before(self, cutoff_iso: str) -> int:
+        with self._lock:
+            cur = self._conn.execute("DELETE FROM login_logs WHERE logged_at < ?", (cutoff_iso,))
+            self._conn.commit()
+            return int(cur.rowcount or 0)
+
+    def delete_all_login_logs(self) -> int:
+        with self._lock:
+            cur = self._conn.execute("DELETE FROM login_logs")
+            self._conn.commit()
+            return int(cur.rowcount or 0)
+
+    def delete_all_tool_usage_logs(self) -> int:
+        with self._lock:
+            cur = self._conn.execute("DELETE FROM tool_usage_logs")
+            self._conn.commit()
+            return int(cur.rowcount or 0)
+
+    def get_setting(self, key: str) -> Optional[Dict[str, Any]]:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT value_json FROM app_settings WHERE key = ?", (key,)
+            ).fetchone()
+            if not row:
+                return None
+            return json.loads(row["value_json"])
+
+    def set_setting(self, key: str, data: Dict[str, Any]) -> None:
+        with self._lock:
+            existing = self._conn.execute(
+                "SELECT value_json FROM app_settings WHERE key = ?", (key,)
+            ).fetchone()
+            merged = json.loads(existing["value_json"]) if existing else {}
+            merged.update(data)
+            self._conn.execute(
+                """
+                INSERT INTO app_settings (key, value_json) VALUES (?, ?)
+                ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json
+                """,
+                (key, json.dumps(merged)),
+            )
+            self._conn.commit()
+
     def add_tool_usage_log(self, entry: Dict[str, Any]) -> str:
         with self._lock:
             cur = self._conn.execute(
                 """
-                INSERT INTO tool_usage_logs (session_id, user_email, user_name, tool_name, entered_at, last_active_at)
-                VALUES (?, ?, ?, ?, ?, ?)
+                INSERT INTO tool_usage_logs (session_id, user_email, user_name, tool_name, actions, entered_at, last_active_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     entry["session_id"],
                     entry["user_email"],
                     entry.get("user_name", ""),
                     entry["tool_name"],
+                    entry.get("actions", ""),
                     entry["entered_at"],
                     entry["last_active_at"],
                 ),
@@ -446,12 +564,20 @@ class _SQLiteBackend:
             self._conn.commit()
             return str(cur.lastrowid)
 
-    def update_tool_usage_activity(self, log_id: str, last_active_at: str) -> None:
+    def update_tool_usage_activity(
+        self, log_id: str, last_active_at: str, actions: Optional[str] = None
+    ) -> None:
         with self._lock:
-            self._conn.execute(
-                "UPDATE tool_usage_logs SET last_active_at = ? WHERE id = ?",
-                (last_active_at, int(log_id)),
-            )
+            if actions is not None:
+                self._conn.execute(
+                    "UPDATE tool_usage_logs SET last_active_at = ?, actions = ? WHERE id = ?",
+                    (last_active_at, actions, int(log_id)),
+                )
+            else:
+                self._conn.execute(
+                    "UPDATE tool_usage_logs SET last_active_at = ? WHERE id = ?",
+                    (last_active_at, int(log_id)),
+                )
             self._conn.commit()
 
     def list_tool_usage_logs(self, limit: int = 500) -> List[Dict[str, Any]]:
@@ -609,10 +735,22 @@ def _cached_tool_comments(tool_name: str) -> List[Dict[str, Any]]:
     return get_backend().list_tool_comments(tool_name=tool_name, limit=200)
 
 
+@st.cache_data(ttl=60, show_spinner=False)
+def _cached_retention_days() -> int:
+    setting = get_backend().get_setting("retention") or {}
+    raw = setting.get("login_log_retention_days", DEFAULT_LOGIN_LOG_RETENTION_DAYS)
+    try:
+        val = int(raw)
+    except Exception:
+        val = DEFAULT_LOGIN_LOG_RETENTION_DAYS
+    return max(MIN_RETENTION_DAYS, min(MAX_RETENTION_DAYS, val))
+
+
 def _clear_read_caches() -> None:
     try:
         _cached_pending_user_count.clear()
         _cached_tool_comments.clear()
+        _cached_retention_days.clear()
     except Exception:
         pass
 
@@ -783,14 +921,86 @@ def record_login_event(
     )
 
 
-def list_login_logs(limit: int = 500) -> List[Dict[str, Any]]:
-    return get_backend().list_login_logs(limit=limit)
+def get_login_log_retention_days() -> int:
+    """Returns configured number of days to retain Login & Session Logs (default 180)."""
+    if _TEST_BACKEND_OVERRIDE is not None:
+        setting = get_backend().get_setting("retention") or {}
+        try:
+            val = int(setting.get("login_log_retention_days", DEFAULT_LOGIN_LOG_RETENTION_DAYS))
+        except Exception:
+            val = DEFAULT_LOGIN_LOG_RETENTION_DAYS
+        return max(MIN_RETENTION_DAYS, min(MAX_RETENTION_DAYS, val))
+    return _cached_retention_days()
+
+
+def set_login_log_retention_days(days: int) -> Tuple[bool, str]:
+    """Updates the number of days to retain Login & Session Logs."""
+    try:
+        days_int = int(days)
+    except Exception:
+        return False, "Retention days must be a whole number."
+    if days_int < MIN_RETENTION_DAYS or days_int > MAX_RETENTION_DAYS:
+        return False, f"Retention days must be between {MIN_RETENTION_DAYS} and {MAX_RETENTION_DAYS}."
+    get_backend().set_setting("retention", {"login_log_retention_days": days_int})
+    _clear_read_caches()
+    return True, f"Login & Session Log retention updated to {days_int} days."
+
+
+def _cutoff_utc_iso(days: int) -> str:
+    return (datetime.now(timezone.utc) - timedelta(days=days)).isoformat(timespec="seconds")
+
+
+def purge_old_login_logs(retention_days: Optional[int] = None) -> int:
+    """Deletes login_logs older than `retention_days` (defaults to configured retention)."""
+    days = get_login_log_retention_days() if retention_days is None else int(retention_days)
+    cutoff = _cutoff_utc_iso(days)
+    deleted = get_backend().delete_login_logs_before(cutoff)
+    get_backend().set_setting("retention", {"last_auto_purge_at": utc_now_iso()})
+    return deleted
+
+
+def delete_all_login_logs() -> int:
+    """Deletes all records in login_logs."""
+    deleted = get_backend().delete_all_login_logs()
+    get_backend().set_setting("retention", {"last_auto_purge_at": utc_now_iso()})
+    return deleted
+
+
+def delete_all_tool_usage_logs() -> int:
+    """Deletes all records in tool_usage_logs."""
+    return get_backend().delete_all_tool_usage_logs()
+
+
+def maybe_auto_purge_login_logs() -> int:
+    """Runs automatic old login log cleanup at most once every 24 hours."""
+    try:
+        setting = get_backend().get_setting("retention") or {}
+        last_run = setting.get("last_auto_purge_at")
+        if last_run:
+            last_dt = datetime.fromisoformat(str(last_run).replace("Z", "+00:00"))
+            if last_dt.tzinfo is None:
+                last_dt = last_dt.replace(tzinfo=timezone.utc)
+            if datetime.now(timezone.utc) - last_dt < timedelta(hours=24):
+                return 0
+        return purge_old_login_logs()
+    except Exception:
+        return 0
+
+
+def list_login_logs(limit: int = 500, retention_days: Optional[int] = None) -> List[Dict[str, Any]]:
+    days = get_login_log_retention_days() if retention_days is None else retention_days
+    min_iso = _cutoff_utc_iso(int(days)) if days and int(days) > 0 else None
+    return get_backend().list_login_logs(limit=limit, min_logged_at=min_iso)
 
 
 def record_tool_entry(
-    session_id: str, user_email: str, tool_name: str, user_name: str = ""
+    session_id: str,
+    user_email: str,
+    tool_name: str,
+    user_name: str = "",
+    actions: str = "",
 ) -> str:
-    """Logs a single tool visit when a user opens a tool."""
+    """Logs a tool usage record when a user actually interacts with a tool."""
     now = utc_now_iso()
     return get_backend().add_tool_usage_log(
         {
@@ -798,17 +1008,18 @@ def record_tool_entry(
             "user_email": (user_email or "").strip().lower(),
             "user_name": user_name or derive_name_from_email(user_email),
             "tool_name": tool_name,
+            "actions": actions,
             "entered_at": now,
             "last_active_at": now,
         }
     )
 
 
-def touch_tool_activity(log_id: str) -> None:
-    """Updates last_active_at for an active tool session log."""
+def touch_tool_activity(log_id: str, actions: Optional[str] = None) -> None:
+    """Updates last_active_at (and optional action summary) for an active tool session log."""
     if not log_id:
         return
-    get_backend().update_tool_usage_activity(str(log_id), utc_now_iso())
+    get_backend().update_tool_usage_activity(str(log_id), utc_now_iso(), actions=actions)
 
 
 def list_tool_usage_logs(limit: int = 500) -> List[Dict[str, Any]]:

@@ -4,6 +4,7 @@ import os
 import sys
 import tempfile
 import unittest
+from datetime import datetime, timedelta, timezone
 
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if PROJECT_ROOT not in sys.path:
@@ -147,6 +148,59 @@ class TestAuthAuditAndComments(unittest.TestCase):
         updated = db.list_tool_comments(tool_name="Merge Files")[0]
         self.assertEqual(updated["admin_note"], "Fixed in latest release")
         self.assertIsNotNone(updated["resolved_at"])
+
+    def test_login_log_retention_and_purge(self):
+        # Default is 180 days
+        self.assertEqual(db.get_login_log_retention_days(), 180)
+
+        now = datetime.now(timezone.utc)
+        old_iso = (now - timedelta(days=185)).isoformat(timespec="seconds")
+        edge_iso = (now - timedelta(days=179)).isoformat(timespec="seconds")
+        recent_iso = (now - timedelta(days=5)).isoformat(timespec="seconds")
+
+        backend = db.get_backend()
+        backend.add_login_log({"user_email": "a@svkm.ac.in", "event_type": "login_success", "logged_at": old_iso})
+        backend.add_login_log({"user_email": "b@svkm.ac.in", "event_type": "login_success", "logged_at": edge_iso})
+        backend.add_login_log({"user_email": "c@svkm.ac.in", "event_type": "login_success", "logged_at": recent_iso})
+
+        # list_login_logs filters to 180 days automatically
+        visible = db.list_login_logs(limit=50)
+        self.assertEqual({r["user_email"] for r in visible}, {"b@svkm.ac.in", "c@svkm.ac.in"})
+
+        # Purge removes old record
+        deleted = db.purge_old_login_logs()
+        self.assertEqual(deleted, 1)
+        all_remaining = db.list_login_logs(limit=50, retention_days=0)
+        self.assertEqual({r["user_email"] for r in all_remaining}, {"b@svkm.ac.in", "c@svkm.ac.in"})
+
+        # Admin changes retention to 30 days and purges again
+        ok, _ = db.set_login_log_retention_days(30)
+        self.assertTrue(ok)
+        self.assertEqual(db.get_login_log_retention_days(), 30)
+        deleted_30 = db.purge_old_login_logs()
+        self.assertEqual(deleted_30, 1)
+        self.assertEqual(len(db.list_login_logs(limit=50)), 1)
+
+        # Manual delete all
+        deleted_all = db.delete_all_login_logs()
+        self.assertEqual(deleted_all, 1)
+        self.assertEqual(len(db.list_login_logs(limit=50)), 0)
+
+    def test_tool_usage_actions_and_clear(self):
+        log_id = db.record_tool_entry(
+            session_id="sess-999",
+            user_email="user1@svkm.ac.in",
+            tool_name="Merge Files",
+            actions="file_upload",
+        )
+        db.touch_tool_activity(log_id, actions="file_upload, download")
+        rows = db.list_tool_usage_logs(limit=10)
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["actions"], "file_upload, download")
+
+        cleared = db.delete_all_tool_usage_logs()
+        self.assertEqual(cleared, 1)
+        self.assertEqual(len(db.list_tool_usage_logs(limit=10)), 0)
 
 
 if __name__ == "__main__":

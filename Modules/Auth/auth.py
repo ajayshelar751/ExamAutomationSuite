@@ -127,8 +127,13 @@ def _clear_auth_session() -> None:
         "_auth_session_id",
         "_auth_last_status_check",
         "_platform_tracked_tool",
+        "_platform_active_tool",
+        "_platform_tool_initialized",
+        "_platform_tool_baseline",
         "_platform_tool_log_id",
+        "_platform_tool_actions",
         "_platform_tool_last_ping",
+        "_platform_purge_checked",
     ):
         st.session_state.pop(key, None)
     st.session_state["authenticated"] = False

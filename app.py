@@ -21,22 +21,22 @@ try:
         format_ist_full,
         get_pending_user_count,
         get_user,
-        record_tool_entry,
-        touch_tool_activity,
+        maybe_auto_purge_login_logs,
         update_user_password,
         verify_user_password,
     )
+    from Modules.Auth.usage_tracker import execute_tool_with_usage_tracking, reset_tool_tracking
 except Exception:
     from Auth.auth import require_auth, render_logout_button, is_admin, get_current_user
     from Auth.db import (
         format_ist_full,
         get_pending_user_count,
         get_user,
-        record_tool_entry,
-        touch_tool_activity,
+        maybe_auto_purge_login_logs,
         update_user_password,
         verify_user_password,
     )
+    from Auth.usage_tracker import execute_tool_with_usage_tracking, reset_tool_tracking
 
 try:
     from Modules.UI.icons import get_svg_icon, get_tool_icon
@@ -301,35 +301,13 @@ else:
 def update_menu():
     st.session_state.selected_tool = st.session_state.sidebar_radio
 
-def _track_active_tool_visit(tool_name: str) -> None:
-    """Records a deduplicated tool visit when a user switches tools and throttles activity pings."""
-    if tool_name in _NON_TOOL_PAGES:
-        st.session_state["_platform_tracked_tool"] = None
-        st.session_state["_platform_tool_log_id"] = None
-        return
+def _run_tool(tool_name: str, tool_fn):
+    """Runs an existing tool inside the non-invasive actual-usage tracker."""
+    return execute_tool_with_usage_tracking(tool_name, tool_fn, _current_user)
 
-    now_ts = time.time()
-    if st.session_state.get("_platform_tracked_tool") != tool_name:
-        try:
-            log_id = record_tool_entry(
-                session_id=_current_user.get("session_id", ""),
-                user_email=_current_user.get("email", ""),
-                tool_name=tool_name,
-                user_name=_current_user.get("name", ""),
-            )
-            st.session_state["_platform_tracked_tool"] = tool_name
-            st.session_state["_platform_tool_log_id"] = log_id
-            st.session_state["_platform_tool_last_ping"] = now_ts
-        except Exception:
-            pass
-    else:
-        last_ping = float(st.session_state.get("_platform_tool_last_ping", 0.0))
-        if now_ts - last_ping >= 60.0 and st.session_state.get("_platform_tool_log_id"):
-            try:
-                touch_tool_activity(st.session_state["_platform_tool_log_id"])
-                st.session_state["_platform_tool_last_ping"] = now_ts
-            except Exception:
-                pass
+if not st.session_state.get("_platform_purge_checked"):
+    st.session_state["_platform_purge_checked"] = True
+    maybe_auto_purge_login_logs()
 
 # --------------------
 # Sidebar
@@ -377,9 +355,9 @@ render_logout_button()
 # --------------------
 # App Router
 # --------------------
-_track_active_tool_visit(st.session_state.selected_tool)
-
-if st.session_state.selected_tool not in _NON_TOOL_PAGES:
+if st.session_state.selected_tool in _NON_TOOL_PAGES:
+    reset_tool_tracking()
+else:
     render_tool_comments_bar(
         st.session_state.selected_tool,
         _current_user.get("email", ""),
@@ -563,7 +541,7 @@ if st.session_state.selected_tool == "Dashboard":
 # 2. OSM Dashboard
 elif st.session_state.selected_tool == "OSM Dashboard":
     if ced_examination_reports is not None:
-        ced_examination_reports()
+        _run_tool("OSM Dashboard", ced_examination_reports)
     else:
         st.title("OSM Dashboard")
         st.error(
@@ -576,7 +554,7 @@ elif st.session_state.selected_tool == "OSM Dashboard":
 # 3. Exam Timetable Generator
 elif st.session_state.selected_tool == "Exam Timetable Generator":
     if exam_timetable_generator is not None:
-        exam_timetable_generator()
+        _run_tool("Exam Timetable Generator", exam_timetable_generator)
     else:
         st.title("Exam Timetable Generator")
         st.error(f"`{_etg_import_error_message}`")
@@ -584,7 +562,7 @@ elif st.session_state.selected_tool == "Exam Timetable Generator":
 # 4. Blank Marksheet to PDF
 elif st.session_state.selected_tool == "Blank Marksheet to PDF":
     if blank_marksheet_to_pdf is not None:
-        blank_marksheet_to_pdf()
+        _run_tool("Blank Marksheet to PDF", blank_marksheet_to_pdf)
     else:
         st.title("Blank Marksheet to PDF")
         st.error(
@@ -597,7 +575,7 @@ elif st.session_state.selected_tool == "Blank Marksheet to PDF":
 # 5. Hall Ticket Verification
 elif st.session_state.selected_tool == "Hall Ticket Verification":
     if hallticket_verification is not None:
-        hallticket_verification()
+        _run_tool("Hall Ticket Verification", hallticket_verification)
     else:
         st.title("Hall Ticket Verification")
         st.error(
@@ -610,7 +588,7 @@ elif st.session_state.selected_tool == "Hall Ticket Verification":
 # 6. Gracing Checker
 elif st.session_state.selected_tool == "Gracing Checker":
     if gracing_checker is not None:
-        gracing_checker()
+        _run_tool("Gracing Checker", gracing_checker)
     else:
         st.title("Gracing Checker")
         st.info("This tool is under development.")
@@ -618,7 +596,7 @@ elif st.session_state.selected_tool == "Gracing Checker":
 # 5. Questionwise Checker
 elif st.session_state.selected_tool == "Questionwise Checker":
     if questionwise_checker is not None:
-        questionwise_checker()
+        _run_tool("Questionwise Checker", questionwise_checker)
     else:
         st.title("Questionwise Checker")
         st.error(f"`{_qc_import_error_message}`")
@@ -626,7 +604,7 @@ elif st.session_state.selected_tool == "Questionwise Checker":
 # 6. Letters to Ext. Examiners
 elif st.session_state.selected_tool == "Letters to Ext. Examiners":
     if letters_to_ext_examiners is not None:
-        letters_to_ext_examiners()
+        _run_tool("Letters to Ext. Examiners", letters_to_ext_examiners)
     else:
         st.title("Letters to Ext. Examiners")
         st.error(f"`{_lte_import_error_message}`")
@@ -634,7 +612,7 @@ elif st.session_state.selected_tool == "Letters to Ext. Examiners":
 # 7. Rank List Generator
 elif st.session_state.selected_tool == "Rank List Generator":
     if rank_list_generator is not None:
-        rank_list_generator()
+        _run_tool("Rank List Generator", rank_list_generator)
     else:
         st.title("Rank List Generator")
         st.error(f"`{_rlg_import_error_message}`")
@@ -642,7 +620,7 @@ elif st.session_state.selected_tool == "Rank List Generator":
 # 8. Result Gazette PDF to Excel
 elif st.session_state.selected_tool == "Result Gazette PDF to Excel":
     if result_gazette_to_excel is not None:
-        result_gazette_to_excel()
+        _run_tool("Result Gazette PDF to Excel", result_gazette_to_excel)
     else:
         st.title("Result Gazette PDF to Excel")
         st.error(
@@ -655,7 +633,7 @@ elif st.session_state.selected_tool == "Result Gazette PDF to Excel":
 # 9. Grade Sheet to Excel
 elif st.session_state.selected_tool == "Grade Sheet to Excel":
     if grade_sheet_to_excel is not None:
-        grade_sheet_to_excel()
+        _run_tool("Grade Sheet to Excel", grade_sheet_to_excel)
     else:
         st.title("Grade Sheet to Excel")
         st.error(
@@ -668,7 +646,7 @@ elif st.session_state.selected_tool == "Grade Sheet to Excel":
 # 9b. GradeSheet to Gazette Verifier
 elif st.session_state.selected_tool == "GradeSheet to Gazette Verifier":
     if gradesheet_to_gazette_verifier is not None:
-        gradesheet_to_gazette_verifier()
+        _run_tool("GradeSheet to Gazette Verifier", gradesheet_to_gazette_verifier)
     else:
         st.title("GradeSheet to Gazette Verifier")
         st.error(
@@ -681,7 +659,7 @@ elif st.session_state.selected_tool == "GradeSheet to Gazette Verifier":
 # 10. Convocation Data Generator
 elif st.session_state.selected_tool == "Convocation Data Generator":
     if convocation_data_generator is not None:
-        convocation_data_generator()
+        _run_tool("Convocation Data Generator", convocation_data_generator)
     else:
         st.title("Convocation Data Generator")
         st.error(f"`{_cdg_import_error_message}`")
@@ -689,7 +667,7 @@ elif st.session_state.selected_tool == "Convocation Data Generator":
 # 10b. DigiLocker Reconciliation
 elif st.session_state.selected_tool == "DigiLocker Reconciliation":
     if digilocker_reconciliation is not None:
-        digilocker_reconciliation()
+        _run_tool("DigiLocker Reconciliation", digilocker_reconciliation)
     else:
         st.title("DigiLocker Reconciliation")
         st.error(
@@ -712,7 +690,7 @@ elif st.session_state.selected_tool == "Result Analysis":
 # 13. Data Analysis
 elif st.session_state.selected_tool == "Data Analysis":
     if data_analysis is not None:
-        data_analysis()
+        _run_tool("Data Analysis", data_analysis)
     else:
         st.title("Data Analysis")
         st.error(f"`{_da_import_error_message}`")
@@ -725,7 +703,7 @@ elif st.session_state.selected_tool == "Data Cleaner":
 # 15. Merge Files
 elif st.session_state.selected_tool == "Merge Files":
     if merge_files is not None:
-        merge_files()
+        _run_tool("Merge Files", merge_files)
     else:
         st.title("Merge Files")
         st.error(f"`{_mf_import_error_message}`")
@@ -733,7 +711,7 @@ elif st.session_state.selected_tool == "Merge Files":
 # 16. Student Photo & Sign
 elif st.session_state.selected_tool == "Student Photo & Sign":
     if student_photo_sign is not None:
-        student_photo_sign()
+        _run_tool("Student Photo & Sign", student_photo_sign)
     else:
         st.title("Student Photo & Sign")
         st.error(

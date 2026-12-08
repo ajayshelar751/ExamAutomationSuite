@@ -22,16 +22,21 @@ import streamlit as st
 from Modules.Auth.auth import get_current_user, is_admin
 from Modules.Auth.db import (
     IST_TZ,
+    delete_all_login_logs,
+    delete_all_tool_usage_logs,
     format_ist,
     format_ist_full,
     get_admin_email,
     get_backend_name,
+    get_login_log_retention_days,
     is_cloud_persistent,
     list_login_logs,
     list_tool_comments,
     list_tool_usage_logs,
     list_users,
     preapprove_user,
+    purge_old_login_logs,
+    set_login_log_retention_days,
     update_tool_comment_status,
     update_user_password,
     update_user_status,
@@ -176,13 +181,97 @@ def _render_user_management_tab(admin_email: str, users: List[Dict]) -> None:
                     st.error(msg)
 
 
+def _on_save_retention() -> None:
+    days_val = st.session_state.get("_adm_retention_days_input", 180)
+    ok, msg = set_login_log_retention_days(int(days_val))
+    st.session_state["_adm_flash_logs"] = (ok, msg)
+
+
+def _on_purge_old_logs(retention_days: int) -> None:
+    deleted = purge_old_login_logs(retention_days)
+    st.session_state["_adm_flash_logs"] = (
+        True,
+        f"Deleted {deleted} login log(s) older than {retention_days} days.",
+    )
+
+
+def _on_delete_all_login_logs() -> None:
+    deleted = delete_all_login_logs()
+    st.session_state["_adm_confirm_del_all_logs"] = False
+    st.session_state["_adm_flash_logs"] = (True, f"Deleted {deleted} login log(s) from storage.")
+
+
+def _on_delete_all_usage_logs() -> None:
+    deleted = delete_all_tool_usage_logs()
+    st.session_state["_adm_confirm_del_all_usage"] = False
+    st.session_state["_adm_flash_usage"] = (True, f"Cleared {deleted} tool usage record(s).")
+
+
 def _render_login_logs_tab(login_logs: List[Dict]) -> None:
-    st.subheader("Login & Session Audit Log (IST)")
+    retention_days = get_login_log_retention_days()
+    st.subheader(f"Login & Session Audit Log (Last {retention_days} Days · IST)")
+
+    flash = st.session_state.pop("_adm_flash_logs", None)
+    if flash:
+        ok_f, msg_f = flash
+        st.success(msg_f) if ok_f else st.error(msg_f)
+
+    with st.expander(f"⚙️ Log Retention & Firebase Storage Management (Current: {retention_days} days)", expanded=False):
+        st.caption(
+            "Only logs within the retention window are displayed and retained. "
+            "Expired records are pruned automatically every 24h, or you can purge/delete manually below to save Firebase space."
+        )
+        r_col1, r_col2, r_col3 = st.columns([1.2, 1, 1.3])
+        with r_col1:
+            st.number_input(
+                "Retain Login Logs (Days)",
+                min_value=1,
+                max_value=3650,
+                value=retention_days,
+                step=1,
+                key="_adm_retention_days_input",
+            )
+        with r_col2:
+            st.markdown("<div style='height: 28px;'></div>", unsafe_allow_html=True)
+            st.button(
+                "💾 Save Retention Days",
+                key="_adm_save_retention_btn",
+                use_container_width=True,
+                on_click=_on_save_retention,
+            )
+        with r_col3:
+            st.markdown("<div style='height: 28px;'></div>", unsafe_allow_html=True)
+            st.button(
+                f"🗑️ Purge Older Than {retention_days}d Now",
+                key="_adm_purge_old_logs_btn",
+                type="primary",
+                use_container_width=True,
+                on_click=_on_purge_old_logs,
+                args=(retention_days,),
+            )
+
+        st.markdown("---")
+        d_col1, d_col2 = st.columns([2, 1])
+        with d_col1:
+            confirm_all = st.checkbox(
+                "Confirm permanent deletion of ALL login & session logs",
+                key="_adm_confirm_del_all_logs",
+            )
+        with d_col2:
+            st.button(
+                "🗑️ Delete All Login Logs",
+                key="_adm_del_all_logs_btn",
+                disabled=not confirm_all,
+                use_container_width=True,
+                on_click=_on_delete_all_login_logs,
+            )
+
     if not login_logs:
-        st.info("No login activity recorded yet.")
+        st.info(f"No login activity recorded within the last {retention_days} days.")
         return
 
     today_ist = datetime.now(IST_TZ).date()
+    default_window = min(30, retention_days)
     f1, f2, f3 = st.columns([2, 2, 2])
     all_emails = sorted({r.get("user_email", "") for r in login_logs if r.get("user_email")})
     all_events = sorted({r.get("event_type", "") for r in login_logs if r.get("event_type")})
@@ -199,14 +288,14 @@ def _render_login_logs_tab(login_logs: List[Dict]) -> None:
     with f3:
         date_range = st.date_input(
             "Date Range (IST)",
-            value=(today_ist - timedelta(days=30), today_ist),
+            value=(today_ist - timedelta(days=default_window), today_ist),
             key="_adm_log_dates",
         )
 
     start_d, end_d = (
         (date_range[0], date_range[1])
         if isinstance(date_range, (tuple, list)) and len(date_range) == 2
-        else (today_ist - timedelta(days=30), today_ist)
+        else (today_ist - timedelta(days=default_window), today_ist)
     )
 
     rows = []
@@ -246,8 +335,18 @@ def _render_login_logs_tab(login_logs: List[Dict]) -> None:
 
 def _render_tool_usage_tab(usage_logs: List[Dict]) -> None:
     st.subheader("Tool Usage Analytics & Audit Trail (IST)")
+    st.caption(
+        "Tracks **actual tool usage** (file uploads, processing/sync actions, downloads, and input/filter changes). "
+        "Simple navigation clicks onto a tool are not counted."
+    )
+
+    flash_u = st.session_state.pop("_adm_flash_usage", None)
+    if flash_u:
+        ok_u, msg_u = flash_u
+        st.success(msg_u) if ok_u else st.error(msg_u)
+
     if not usage_logs:
-        st.info("No tool usage recorded yet.")
+        st.info("No actual tool usage recorded yet.")
         return
 
     today_ist = datetime.now(IST_TZ).date()
@@ -335,10 +434,11 @@ def _render_tool_usage_tab(usage_logs: List[Dict]) -> None:
         detail_rows.append(
             {
                 "Date (IST)": d_str,
-                "Opened Time (IST)": t_str,
+                "Started Time (IST)": t_str,
                 "Last Active (IST)": format_ist_full(r.get("last_active_at")),
                 "User Email": r.get("user_email", ""),
                 "Tool Name": r.get("tool_name", ""),
+                "Actions": r.get("actions") or "-",
                 "Session ID": (r.get("session_id") or "")[:12],
             }
         )
@@ -351,6 +451,23 @@ def _render_tool_usage_tab(usage_logs: List[Dict]) -> None:
         mime="text/csv",
         key="_adm_dl_usage_csv",
     )
+
+    with st.expander("🗑️ Clear Tool Usage Logs", expanded=False):
+        st.caption("Use this to clear historical tool usage records (e.g., earlier click-based test logs) to free Firebase space.")
+        u_col1, u_col2 = st.columns([2, 1])
+        with u_col1:
+            confirm_u = st.checkbox(
+                "Confirm permanent deletion of ALL tool usage logs",
+                key="_adm_confirm_del_all_usage",
+            )
+        with u_col2:
+            st.button(
+                "🗑️ Delete All Usage Logs",
+                key="_adm_del_all_usage_btn",
+                disabled=not confirm_u,
+                use_container_width=True,
+                on_click=_on_delete_all_usage_logs,
+            )
 
 
 def _render_comments_tab(comments: List[Dict]) -> None:
