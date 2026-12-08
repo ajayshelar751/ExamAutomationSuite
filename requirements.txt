@@ -15,3 +15,4 @@ pdfplumber
 PyMuPDF
 python-calamine
 xlsxwriter
+firebase-admin>=6.5.0

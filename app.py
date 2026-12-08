@@ -12,19 +12,45 @@ PROJECT_ROOT = os.path.dirname(os.path.abspath(__file__))
 if PROJECT_ROOT not in sys.path:
     sys.path.insert(0, PROJECT_ROOT)
 
+import time
 import streamlit as st
 
 try:
-    from Modules.Auth.auth import require_auth, render_logout_button
+    from Modules.Auth.auth import require_auth, render_logout_button, is_admin, get_current_user
+    from Modules.Auth.db import (
+        format_ist_full,
+        get_pending_user_count,
+        get_user,
+        record_tool_entry,
+        touch_tool_activity,
+        update_user_password,
+        verify_user_password,
+    )
 except Exception:
-    from Auth.auth import require_auth, render_logout_button
+    from Auth.auth import require_auth, render_logout_button, is_admin, get_current_user
+    from Auth.db import (
+        format_ist_full,
+        get_pending_user_count,
+        get_user,
+        record_tool_entry,
+        touch_tool_activity,
+        update_user_password,
+        verify_user_password,
+    )
 
 try:
     from Modules.UI.icons import get_svg_icon, get_tool_icon
     from Modules.UI.theme import apply_theme_css, render_compact_theme_toggle, get_current_theme
+    from Modules.UI.comments import render_tool_comments_bar
 except Exception:
     from UI.icons import get_svg_icon, get_tool_icon
     from UI.theme import apply_theme_css, render_compact_theme_toggle, get_current_theme
+    from UI.comments import render_tool_comments_bar
+
+try:
+    from Modules.Admin.admin_view import show as admin_view
+except Exception:
+    admin_view = None
 
 # --------------------
 # Module Imports
@@ -223,6 +249,10 @@ apply_theme_css()
 # --------------------
 require_auth()
 
+_current_user = get_current_user()
+_user_is_admin = is_admin()
+_NON_TOOL_PAGES = {"Dashboard", "Admin View", "Settings"}
+
 # --------------------
 # Shared Session State & Menu
 # --------------------
@@ -247,8 +277,10 @@ tools_list = [
     "Data Cleaner",
     "Merge Files",
     "Student Photo & Sign",
-    "Settings",
 ]
+if _user_is_admin:
+    tools_list.append("Admin View")
+tools_list.append("Settings")
 
 def normalize_tool_name(name: str) -> str:
     """Normalizes tool name to match clean list, preserving compatibility with legacy emoji links."""
@@ -268,6 +300,36 @@ else:
 
 def update_menu():
     st.session_state.selected_tool = st.session_state.sidebar_radio
+
+def _track_active_tool_visit(tool_name: str) -> None:
+    """Records a deduplicated tool visit when a user switches tools and throttles activity pings."""
+    if tool_name in _NON_TOOL_PAGES:
+        st.session_state["_platform_tracked_tool"] = None
+        st.session_state["_platform_tool_log_id"] = None
+        return
+
+    now_ts = time.time()
+    if st.session_state.get("_platform_tracked_tool") != tool_name:
+        try:
+            log_id = record_tool_entry(
+                session_id=_current_user.get("session_id", ""),
+                user_email=_current_user.get("email", ""),
+                tool_name=tool_name,
+                user_name=_current_user.get("name", ""),
+            )
+            st.session_state["_platform_tracked_tool"] = tool_name
+            st.session_state["_platform_tool_log_id"] = log_id
+            st.session_state["_platform_tool_last_ping"] = now_ts
+        except Exception:
+            pass
+    else:
+        last_ping = float(st.session_state.get("_platform_tool_last_ping", 0.0))
+        if now_ts - last_ping >= 60.0 and st.session_state.get("_platform_tool_log_id"):
+            try:
+                touch_tool_activity(st.session_state["_platform_tool_log_id"])
+                st.session_state["_platform_tool_last_ping"] = now_ts
+            except Exception:
+                pass
 
 # --------------------
 # Sidebar
@@ -290,6 +352,9 @@ st.sidebar.markdown(
 
 st.sidebar.markdown("<hr style='margin: 0.5rem 0 0.75rem 0; border: none; border-top: 1px solid var(--border-color);'/>", unsafe_allow_html=True)
 
+if st.session_state.get("sidebar_radio") != st.session_state.selected_tool:
+    st.session_state["sidebar_radio"] = st.session_state.selected_tool
+
 menu = st.sidebar.radio(
     "Select Tool",
     tools_list,
@@ -299,14 +364,40 @@ menu = st.sidebar.radio(
     label_visibility="collapsed"
 )
 
+if _user_is_admin:
+    try:
+        _pending_cnt = get_pending_user_count()
+        if _pending_cnt > 0:
+            st.sidebar.warning(f"🔔 {_pending_cnt} pending approval request(s)")
+    except Exception:
+        pass
+
 render_logout_button()
 
 # --------------------
 # App Router
 # --------------------
+_track_active_tool_visit(st.session_state.selected_tool)
+
+if st.session_state.selected_tool not in _NON_TOOL_PAGES:
+    render_tool_comments_bar(
+        st.session_state.selected_tool,
+        _current_user.get("email", ""),
+        _current_user.get("name", ""),
+    )
 
 # 1. Main Dashboard
 if st.session_state.selected_tool == "Dashboard":
+    if _user_is_admin:
+        _dash_col_a, _dash_col_b = st.columns([4, 1])
+        with _dash_col_a:
+            _p_cnt = get_pending_user_count()
+            if _p_cnt > 0:
+                st.info(f"🛡️ **Admin Notice:** You have **{_p_cnt}** pending `@svkm.ac.in` access request(s) awaiting review.")
+        with _dash_col_b:
+            if st.button("🛡️ Open Admin View", key="_dash_open_admin_btn", use_container_width=True, type="primary"):
+                st.session_state.selected_tool = "Admin View"
+                st.rerun()
     building_icon = get_svg_icon("building", size=14, color="currentColor")
     
     st.markdown(
@@ -652,7 +743,42 @@ elif st.session_state.selected_tool == "Student Photo & Sign":
             "and defines a `run()` or `show()` entry point function."
         )
 
-# 17. Settings
+# 17. Admin View (Admin Only)
+elif st.session_state.selected_tool == "Admin View":
+    if admin_view is not None:
+        admin_view()
+    else:
+        st.title("Admin View")
+        st.error("Admin module could not be loaded.")
+
+# 18. Settings
 elif st.session_state.selected_tool == "Settings":
-    st.title("Settings")
-    st.info("Application settings will appear here")
+    st.title("⚙️ Account & Security Settings")
+    _acct = get_user(_current_user.get("email", "")) or {}
+    with st.container(border=True):
+        st.subheader("Signed-In Profile")
+        c1, c2 = st.columns(2)
+        with c1:
+            st.markdown(f"**Email ID:** `{_current_user.get('email', '')}`")
+            st.markdown(f"**Role:** `{_acct.get('role', _current_user.get('role', 'user')).upper()}`")
+        with c2:
+            st.markdown(f"**Status:** `{_acct.get('status', 'approved').upper()}`")
+            st.markdown(f"**Approved On (IST):** {format_ist_full(_acct.get('approved_at'))}")
+
+    with st.container(border=True):
+        st.subheader("Change Password")
+        with st.form("_settings_change_pw_form", clear_on_submit=True):
+            cur_pw = st.text_input("Current Password", type="password", key="_set_cur_pw")
+            new_pw = st.text_input("New Password (minimum 8 characters)", type="password", key="_set_new_pw")
+            conf_pw = st.text_input("Confirm New Password", type="password", key="_set_conf_pw")
+            if st.form_submit_button("Update Password", type="primary"):
+                if not verify_user_password(_current_user.get("email", ""), cur_pw):
+                    st.error("Current password is incorrect.")
+                elif new_pw != conf_pw:
+                    st.error("New passwords do not match.")
+                else:
+                    ok, msg = update_user_password(_current_user.get("email", ""), new_pw)
+                    if ok:
+                        st.success(msg)
+                    else:
+                        st.error(msg)

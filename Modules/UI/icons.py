@@ -36,6 +36,7 @@ SVG_PATHS = {
     "check": """<polyline points="20 6 9 17 4 12"/>""",
     "alert": """<circle cx="12" cy="12" r="10"/><line x1="12" x2="12" y1="8" y2="12"/><line x1="12" x2="12.01" y1="16" y2="16"/>""",
     "shield": """<path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/>""",
+    "admin": """<path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><path d="m9 12 2 2 4-4"/>""",
     "arrow_right": """<line x1="5" y1="12" x2="19" y2="12"/><polyline points="12 5 19 12 12 19"/>""",
     "building": """<rect width="16" height="20" x="4" y="2" rx="2" ry="2"/><path d="M9 22v-4h6v4"/><path d="M8 6h.01"/><path d="M16 6h.01"/><path d="M8 10h.01"/><path d="M16 10h.01"/><path d="M8 14h.01"/><path d="M16 14h.01"/>""",
 }
@@ -63,6 +64,7 @@ TOOL_ICON_MAP = {
     "Merge Files": "merge",
     "SharePoint Import": "sharepoint",
     "Student Photo & Sign": "photo_sign",
+    "Admin View": "admin",
     "Settings": "settings",
 }
 
