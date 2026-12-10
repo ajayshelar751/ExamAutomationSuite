@@ -42,9 +42,9 @@ This Streamlit tool helps exam staff:
 
 from datetime import datetime
 import io
+import math
 import os
 import re
-import tempfile
 import zipfile
 
 import msoffcrypto
@@ -54,6 +54,33 @@ from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
 import pandas as pd
 import streamlit as st
+
+
+# Precompiled regular expressions reused across rows/columns for speed.
+_RE_MAX_MARKS = re.compile(r"[\(\[]\s*([\d.]+)\s*[\)\]]\s*$")
+_RE_STRIP_MAX = re.compile(r"\s*[\(\[]\s*[\d.]+\s*[\)\]]\s*$")
+_RE_LEAD_NUM = re.compile(r"^\d+\s*[\)\.]\s*")
+_RE_TRAIL_DOT = re.compile(r"\.+\s*$")
+_RE_Q_LABEL = re.compile(
+    r"^Q\s*\.?\s*(\d+)(?:(?:\s*\.\s*|\s*|-)?([A-Za-z]+|[IVXLCDMivxlcdm]+|\d+))?(?:(?:\s*\.\s*|\s*|-)?([A-Za-z]+|[IVXLCDMivxlcdm]+|\d+))?$"
+)
+_RE_PLUS_PREFIX = re.compile(r"^\+\s*")
+_RE_INT_STR = re.compile(r"\s*\d+(\.0+)?\s*")
+_RE_PAREN_NUM = re.compile(r"\(([\d.]+)\)")
+_RE_SEMESTER_WORD = re.compile(r"(?i)\bsemester\b")
+_NON_NUMERIC_TOKENS = frozenset({"", "NA", "NAN", "NONE", "ABSENT", "UFM", "AB"})
+
+
+def _st_cache_data(**kwargs):
+    """Wraps st.cache_data when running inside Streamlit; no-op fallback otherwise."""
+    cache_fn = getattr(st, "cache_data", None)
+    if callable(cache_fn):
+        return cache_fn(**kwargs)
+
+    def _decorator(fn):
+        return fn
+
+    return _decorator
 
 
 # ==================================================
@@ -116,6 +143,7 @@ COLUMNS_TO_DROP_STANDARD = [
     "Semester Marks",
     "Total Marks Obtained",
     "Change %",
+    "Excluded Extra Marks",
 ]
 
 # Columns to drop from the formatted downloaded Excel files.
@@ -303,18 +331,15 @@ def parse_question_column_info(col_name):
     Returns dict with col, main_q, sub_part, max_marks, or None if not a question column.
     """
     s = str(col_name).strip()
-    m_max = re.search(r"[\(\[]\s*([\d.]+)\s*[\)\]]\s*$", s)
+    m_max = _RE_MAX_MARKS.search(s)
     max_marks = float(m_max.group(1)) if m_max else None
 
-    s_body = re.sub(r"\s*[\(\[]\s*[\d.]+\s*[\)\]]\s*$", "", s).strip()
-    s_body = re.sub(r"^\d+\s*[\)\.]\s*", "", s_body).strip()
+    s_body = _RE_STRIP_MAX.sub("", s).strip()
+    s_body = _RE_LEAD_NUM.sub("", s_body).strip()
     # Allow optional trailing dot(s) after question/sub-part label (e.g., "2) Q2A. (8.00)").
-    s_body = re.sub(r"\.+\s*$", "", s_body).strip()
+    s_body = _RE_TRAIL_DOT.sub("", s_body).strip()
 
-    m_q = re.match(
-        r"^Q\s*\.?\s*(\d+)(?:(?:\s*\.\s*|\s*|-)?([A-Za-z]+|[IVXLCDMivxlcdm]+|\d+))?(?:(?:\s*\.\s*|\s*|-)?([A-Za-z]+|[IVXLCDMivxlcdm]+|\d+))?$",
-        s_body,
-    )
+    m_q = _RE_Q_LABEL.match(s_body)
     if not m_q:
         return None
 
@@ -337,14 +362,31 @@ def _parse_numeric_mark(val):
     """Returns float mark if cell is non-blank, non-NA, and numeric; else None."""
     if val is None:
         return None
+    if isinstance(val, (int, float)) and not isinstance(val, bool):
+        return None if math.isnan(val) else float(val)
     s = str(val).strip()
-    if s == "" or s.upper() in ("NA", "NAN", "NONE", "ABSENT", "UFM", "AB"):
+    if not s or s.upper() in _NON_NUMERIC_TOKENS:
         return None
-    cleaned = re.sub(r"^\+\s*", "", s)
+    if s[0] == "+":
+        s = s[1:].lstrip()
     try:
-        return float(cleaned)
+        num = float(s)
+        return None if math.isnan(num) else num
     except (ValueError, TypeError):
         return None
+
+
+def _build_question_groups(question_columns):
+    """Parses question column headers once into (groups_by_main_q, ungrouped_cols)."""
+    groups = {}
+    ungrouped_cols = []
+    for col in question_columns:
+        info = parse_question_column_info(col)
+        if info is not None:
+            groups.setdefault(info["main_q"], []).append(col)
+        else:
+            ungrouped_cols.append(col)
+    return groups, ungrouped_cols
 
 
 def infer_subquestion_best_k_map(df, question_columns):
@@ -352,6 +394,7 @@ def infer_subquestion_best_k_map(df, question_columns):
     Automatically infers how many sub-questions count (best_k) for each main
     question group (e.g. Q1, Q2, Q3) from the question headers and, when
     needed, by checking candidate k values against TotalObtainedScore.
+    Uses precomputed per-row sorted prefix sums for O(1) candidate evaluation.
     """
     groups = {}
     for col in question_columns:
@@ -386,30 +429,81 @@ def infer_subquestion_best_k_map(df, question_columns):
         best_k_map[main_q] = n_subs
 
     if ambiguous_groups and "TotalObtainedScore" in df.columns:
+        # Extract valid rows (where TotalObtainedScore is numeric) once.
+        tot_raw = df["TotalObtainedScore"].tolist()
+        valid_row_positions = []
+        valid_tots = []
+        for pos, val in enumerate(tot_raw):
+            t = _parse_numeric_mark(val)
+            if t is not None:
+                valid_row_positions.append(pos)
+                valid_tots.append(t)
+
+        n_valid = len(valid_row_positions)
+        if n_valid == 0:
+            return best_k_map
+
+        # Pre-parse every referenced question column once into numeric lists for valid rows.
+        needed_cols = {x["col"] for items in groups.values() for x in items if x["col"] in df.columns}
+        parsed_cols = {}
+        for col in needed_cols:
+            col_vals = df[col].tolist()
+            parsed_cols[col] = [_parse_numeric_mark(col_vals[pos]) for pos in valid_row_positions]
+
+        def _build_prefix_table(col_list):
+            """Returns list (one per valid row) of prefix sums of descending non-None marks."""
+            present = [parsed_cols[c] for c in col_list if c in parsed_cols]
+            table = []
+            for r in range(n_valid):
+                vals = [arr[r] for arr in present if arr[r] is not None]
+                if len(vals) > 1:
+                    vals.sort(reverse=True)
+                pref = [0.0]
+                acc = 0.0
+                for v in vals:
+                    acc += v
+                    pref.append(acc)
+                table.append(pref)
+            return table
+
+        # Prefix sums for all items per main_q (used for both uniform u_k and fixed other groups).
+        all_group_prefixes = {
+            mq: _build_prefix_table([x["col"] for x in items])
+            for mq, items in groups.items()
+        }
+        # Prefix sums specifically for ambiguous sub_items (identical to all_group_prefixes when no main item exists).
+        amb_prefixes = {}
+        for mq, q_cols in ambiguous_groups.items():
+            full_cols = [x["col"] for x in groups[mq]]
+            amb_prefixes[mq] = all_group_prefixes[mq] if q_cols == full_cols else _build_prefix_table(q_cols)
+
+        # Pass 1: Uniform best_k across all ambiguous groups.
         max_n_subs = max(len(c) for c in ambiguous_groups.values())
         best_uniform_k = None
         best_uniform_matches = -1
 
+        fixed_group_names = [mq for mq in groups if mq not in ambiguous_groups]
+        amb_group_names = list(ambiguous_groups.keys())
+
+        # Precompute fixed (non-ambiguous) sum per valid row once.
+        fixed_row_sums = [0.0] * n_valid
+        for mq in fixed_group_names:
+            k_fix = best_k_map[mq]
+            prefs = all_group_prefixes[mq]
+            for r in range(n_valid):
+                p = prefs[r]
+                fixed_row_sums[r] += p[k_fix] if k_fix < len(p) else p[-1]
+
         for u_k in range(1, max_n_subs + 1):
             matches = 0
-            evaluated = 0
-            for _, row in df.iterrows():
-                tot = _parse_numeric_mark(row.get("TotalObtainedScore"))
-                if tot is None:
-                    continue
-                evaluated += 1
-                subtotal = 0.0
-                for mq, items in groups.items():
-                    q_cols = [x["col"] for x in items]
-                    vals = sorted(
-                        [v for v in (_parse_numeric_mark(row.get(c)) for c in q_cols) if v is not None],
-                        reverse=True,
-                    )
-                    k_use = min(u_k, len(vals)) if mq in ambiguous_groups else best_k_map[mq]
-                    subtotal += sum(vals[:k_use])
-                if abs(subtotal - tot) <= 0.5001:
+            for r in range(n_valid):
+                subtotal = fixed_row_sums[r]
+                for mq in amb_group_names:
+                    p = all_group_prefixes[mq][r]
+                    subtotal += p[u_k] if u_k < len(p) else p[-1]
+                if abs(subtotal - valid_tots[r]) <= 0.5001:
                     matches += 1
-            if evaluated > 0 and matches > best_uniform_matches:
+            if matches > best_uniform_matches:
                 best_uniform_matches = matches
                 best_uniform_k = u_k
 
@@ -417,37 +511,33 @@ def infer_subquestion_best_k_map(df, question_columns):
             for mq, q_cols in ambiguous_groups.items():
                 best_k_map[mq] = min(best_uniform_k, len(q_cols))
 
+        # Pass 2: Per-group coordinate refinement.
+        all_group_names = list(groups.keys())
         for mq, q_cols in ambiguous_groups.items():
             n_subs = len(q_cols)
             best_matches = -1
             chosen_k = best_k_map[mq]
 
+            # Sum of all OTHER groups using current best_k_map (computed once per mq).
+            other_sums = [0.0] * n_valid
+            for omq in all_group_names:
+                if omq == mq:
+                    continue
+                k_o = best_k_map[omq]
+                prefs = all_group_prefixes[omq]
+                for r in range(n_valid):
+                    p = prefs[r]
+                    other_sums[r] += p[k_o] if k_o < len(p) else p[-1]
+
+            c_prefs = amb_prefixes[mq]
             for cand_k in range(1, n_subs + 1):
                 matches = 0
-                evaluated = 0
-                for _, row in df.iterrows():
-                    tot = _parse_numeric_mark(row.get("TotalObtainedScore"))
-                    if tot is None:
-                        continue
-                    evaluated += 1
-                    subtotal = 0.0
-                    for omq, oitems in groups.items():
-                        if omq == mq:
-                            continue
-                        ocols = [x["col"] for x in oitems]
-                        ovals = sorted(
-                            [v for v in (_parse_numeric_mark(row.get(c)) for c in ocols) if v is not None],
-                            reverse=True,
-                        )
-                        subtotal += sum(ovals[: best_k_map[omq]])
-                    cvals = sorted(
-                        [v for v in (_parse_numeric_mark(row.get(c)) for c in q_cols) if v is not None],
-                        reverse=True,
-                    )
-                    subtotal += sum(cvals[:cand_k])
-                    if abs(subtotal - tot) <= 0.5001:
+                for r in range(n_valid):
+                    p = c_prefs[r]
+                    c_sum = p[cand_k] if cand_k < len(p) else p[-1]
+                    if abs((other_sums[r] + c_sum) - valid_tots[r]) <= 0.5001:
                         matches += 1
-                if evaluated > 0 and matches > best_matches:
+                if matches > best_matches:
                     best_matches = matches
                     chosen_k = cand_k
 
@@ -491,7 +581,7 @@ def predict_semester_total_max_marks(df, question_columns=None, best_k_map=None)
     found_any = False
 
     for col in ungrouped:
-        m = re.search(r"[\(\[]\s*([\d.]+)\s*[\)\]]\s*$", str(col))
+        m = _RE_MAX_MARKS.search(str(col))
         if m:
             total += float(m.group(1))
             found_any = True
@@ -532,17 +622,47 @@ def apply_predicted_semester_total_max_marks(df, question_columns=None, best_k_m
         return df
 
     pred_str = f"!{_fmt_num_clean(predicted)}!"
-    existing_non_empty = df["Semester Total Max Marks"].astype(str).str.strip().replace("", pd.NA).dropna()
-    if existing_non_empty.empty:
+    sem_str = df["Semester Total Max Marks"].astype(str).str.strip()
+    mask_blank = sem_str == ""
+    if mask_blank.all():
         df["Semester Total Max Marks"] = pred_str
-    else:
-        mask_blank = df["Semester Total Max Marks"].astype(str).str.strip() == ""
+    elif mask_blank.any():
         df.loc[mask_blank, "Semester Total Max Marks"] = pred_str
 
     return df
 
 
-def compute_row_excluded_extra_marks(row, df, question_columns, best_k_map=None):
+def _finalize_row_excluded_result(tot, counted_sum, total_extra, excluded_cols):
+    """Shared rounding & output formatter for single-row excluded marks."""
+    diff_tot_counted = round(tot - counted_sum, 4)
+    is_round_up = (
+        (diff_tot_counted > 0)
+        and (diff_tot_counted <= 0.5 + 1e-6)
+        and (abs((diff_tot_counted * 4) - round(diff_tot_counted * 4)) <= 1e-4)
+    )
+    is_round_down = (
+        (diff_tot_counted < 0)
+        and (abs(diff_tot_counted) < 0.5 - 1e-6)
+        and (abs((abs(diff_tot_counted) * 4) - round(abs(diff_tot_counted) * 4)) <= 1e-4)
+    )
+    is_valid_rounding = is_round_up or is_round_down
+
+    if total_extra <= 1e-9:
+        if is_round_up:
+            return f"({_fmt_num_clean(diff_tot_counted)})", excluded_cols, counted_sum, True
+        if is_round_down:
+            return f"({_fmt_num_clean(abs(diff_tot_counted))})", excluded_cols, counted_sum, True
+        return "", excluded_cols, counted_sum, False
+
+    if abs(total_extra - 0.5) <= 1e-6:
+        return "", set(), counted_sum, is_valid_rounding
+
+    rounded = round(total_extra, 2)
+    val_out = int(rounded) if float(rounded).is_integer() else rounded
+    return val_out, excluded_cols, counted_sum, is_valid_rounding
+
+
+def compute_row_excluded_extra_marks(row, df, question_columns, best_k_map=None, parsed_groups=None):
     """
     Computes total excluded extra marks and the non-excluded (counted) sub-question
     sum for a single row across all main question groups.
@@ -558,14 +678,10 @@ def compute_row_excluded_extra_marks(row, df, question_columns, best_k_map=None)
     if best_k_map is None:
         best_k_map = infer_subquestion_best_k_map(df, question_columns)
 
-    groups = {}
-    ungrouped_cols = []
-    for col in question_columns:
-        info = parse_question_column_info(col)
-        if info is not None:
-            groups.setdefault(info["main_q"], []).append(col)
-        else:
-            ungrouped_cols.append(col)
+    if parsed_groups is None:
+        groups, ungrouped_cols = _build_question_groups(question_columns)
+    else:
+        groups, ungrouped_cols = parsed_groups
 
     total_extra = 0.0
     counted_sum = 0.0
@@ -588,37 +704,100 @@ def compute_row_excluded_extra_marks(row, df, question_columns, best_k_map=None)
             counted_sum += sum(v for v, _ in scored)
             continue
 
-        scored_sorted = sorted(scored, key=lambda x: x[0], reverse=True)
-        counted_sum += sum(val for val, _ in scored_sorted[:k])
-        for _, ex_col in scored_sorted[k:]:
+        scored.sort(key=lambda x: x[0], reverse=True)
+        counted_sum += sum(val for val, _ in scored[:k])
+        for val, ex_col in scored[k:]:
             excluded_cols.add(ex_col)
-        total_extra += sum(val for val, _ in scored_sorted[k:])
+            total_extra += val
 
-    # Check fractional rounding between counted_sum and TotalObtainedScore:
-    # - Rounded up (e.g., 18.75 -> 19 diff +0.25, or 18.5 -> 19 diff +0.5): valid rounding, not an error.
-    # - Rounded down (e.g., 18.25 -> 18 diff -0.25): valid rounding (<0.5 dropped), not an error.
-    diff_tot_counted = round(tot - counted_sum, 4)
-    is_round_up = (diff_tot_counted > 0) and (diff_tot_counted <= 0.5 + 1e-6) and (abs((diff_tot_counted * 4) - round(diff_tot_counted * 4)) <= 1e-4)
-    is_round_down = (diff_tot_counted < 0) and (abs(diff_tot_counted) < 0.5 - 1e-6) and (abs((abs(diff_tot_counted) * 4) - round(abs(diff_tot_counted) * 4)) <= 1e-4)
-    is_valid_rounding = is_round_up or is_round_down
-
-    if total_extra <= 1e-9:
-        if is_round_up:
-            return f"({_fmt_num_clean(diff_tot_counted)})", excluded_cols, counted_sum, True
-        if is_round_down:
-            return f"({_fmt_num_clean(abs(diff_tot_counted))})", excluded_cols, counted_sum, True
-        return "", excluded_cols, counted_sum, False
-
-    if abs(total_extra - 0.5) <= 1e-6:
-        return "", set(), counted_sum, is_valid_rounding
-
-    rounded = round(total_extra, 2)
-    val_out = int(rounded) if float(rounded).is_integer() else rounded
-    return val_out, excluded_cols, counted_sum, is_valid_rounding
+    return _finalize_row_excluded_result(tot, counted_sum, total_extra, excluded_cols)
 
 
-def add_excluded_extra_marks_column(df, question_columns=None, best_k_map=None):
-    """Adds 'Excluded Extra Marks' column right after 'Change %' (or 'TotalObtainedScore')."""
+def compute_all_rows_excluded_extra_marks(df, question_columns=None, best_k_map=None):
+    """
+    Fast batch computation of excluded extra marks for every row in `df`.
+    Parses question headers once and reads column lists directly (avoiding df.iterrows()).
+    Returns a list of (ex_val, excluded_cols_set, counted_sum, is_valid_rounding) aligned to df rows.
+    """
+    n_rows = len(df)
+    if n_rows == 0:
+        return []
+
+    q_cols = (
+        question_columns
+        if question_columns is not None
+        else _get_pure_question_columns(df)
+    )
+    if "TotalObtainedScore" not in df.columns:
+        return [("", set(), None, False) for _ in range(n_rows)]
+
+    if best_k_map is None:
+        best_k_map = infer_subquestion_best_k_map(df, q_cols)
+
+    groups, ungrouped_cols = _build_question_groups(q_cols)
+    tot_list = [_parse_numeric_mark(v) for v in df["TotalObtainedScore"].tolist()]
+
+    # Pre-extract numeric arrays for every present question column once.
+    present_cols = set(df.columns)
+    ungrouped_arrays = [
+        [_parse_numeric_mark(v) for v in df[col].tolist()]
+        for col in ungrouped_cols if col in present_cols
+    ]
+    group_specs = []
+    for main_q, g_cols in groups.items():
+        k = best_k_map.get(main_q, len(g_cols))
+        col_arrays = [
+            (col, [_parse_numeric_mark(v) for v in df[col].tolist()])
+            for col in g_cols if col in present_cols
+        ]
+        group_specs.append((k, col_arrays))
+
+    results = []
+    for r in range(n_rows):
+        tot = tot_list[r]
+        if tot is None:
+            results.append(("", set(), None, False))
+            continue
+
+        counted_sum = 0.0
+        total_extra = 0.0
+        excluded_cols = set()
+
+        for arr in ungrouped_arrays:
+            m_val = arr[r]
+            if m_val is not None:
+                counted_sum += m_val
+
+        for k, col_arrays in group_specs:
+            scored = []
+            for col, arr in col_arrays:
+                m_val = arr[r]
+                if m_val is not None:
+                    scored.append((m_val, col))
+
+            if len(scored) <= k:
+                for val, _ in scored:
+                    counted_sum += val
+                continue
+
+            scored.sort(key=lambda x: x[0], reverse=True)
+            for val, _ in scored[:k]:
+                counted_sum += val
+            for val, ex_col in scored[k:]:
+                excluded_cols.add(ex_col)
+                total_extra += val
+
+        results.append(_finalize_row_excluded_result(tot, counted_sum, total_extra, excluded_cols))
+
+    return results
+
+
+def add_excluded_extra_marks_column(df, question_columns=None, best_k_map=None, return_details=False):
+    """
+    Adds 'Excluded Extra Marks' column right after 'Change %' (or 'TotalObtainedScore').
+    When `return_details=True`, returns `(df, excluded_details_list)` so downstream
+    Excel styling can reuse the precomputed values without recalculating.
+    """
     df = df.copy()
     q_cols = (
         question_columns
@@ -628,12 +807,8 @@ def add_excluded_extra_marks_column(df, question_columns=None, best_k_map=None):
     if best_k_map is None:
         best_k_map = infer_subquestion_best_k_map(df, q_cols)
 
-    extra_values = []
-    for _, row in df.iterrows():
-        val, _, _, _ = compute_row_excluded_extra_marks(row, df, q_cols, best_k_map=best_k_map)
-        extra_values.append(val)
-
-    df["Excluded Extra Marks"] = extra_values
+    details = compute_all_rows_excluded_extra_marks(df, q_cols, best_k_map=best_k_map)
+    df["Excluded Extra Marks"] = [item[0] for item in details]
 
     cols = df.columns.tolist()
     cols.remove("Excluded Extra Marks")
@@ -645,67 +820,91 @@ def add_excluded_extra_marks_column(df, question_columns=None, best_k_map=None):
         cols.append("Excluded Extra Marks")
     df = df[cols]
 
+    if return_details:
+        return df, details
     return df
 
 
 # ==================================================
 # STEP 1: DECRYPT + LOAD UPLOADED FILES
 # ==================================================
+def _read_excel_from_bytes(raw_bytes):
+    """Reads an unencrypted Excel workbook from bytes directly."""
+    buf = io.BytesIO(raw_bytes)
+    if raw_bytes[:4] == b"PK\x03\x04":
+        return pd.read_excel(buf, engine="openpyxl", dtype=object, keep_default_na=False)
+    return pd.read_excel(buf, dtype=object, keep_default_na=False)
+
+
+def _decrypt_ole2_in_memory(raw_bytes):
+    """Attempts in-memory decryption using PASSWORDS without writing temp files to disk."""
+    for password in PASSWORDS:
+        try:
+            in_buf = io.BytesIO(raw_bytes)
+            office_file = msoffcrypto.OfficeFile(in_buf)
+            office_file.load_key(password=password)
+
+            decrypted_buf = io.BytesIO()
+            office_file.decrypt(decrypted_buf)
+            decrypted_buf.seek(0)
+
+            df = pd.read_excel(decrypted_buf, engine="openpyxl", dtype=object, keep_default_na=False)
+            return df, password
+        except Exception:
+            continue
+    return None, None
+
+
 def decrypt_and_load(uploaded_file):
     """
-    Attempts to load unprotected Excel files directly first.
-    If protected, iterates through PASSWORDS list to decrypt.
+    Loads unprotected or password-protected Excel files using magic-byte sniffing
+    and in-memory decryption (avoiding redundant failed reads and disk temp files).
 
     Returns:
         (DataFrame, label) on success, where `label` is either
         "Unprotected (Direct)" or the password that worked.
         (None, None) if the file could not be opened by any means.
     """
-    # --- Attempt 1: file has no password at all ------------------------
-    try:
-        uploaded_file.seek(0)  # Streamlit's UploadedFile is a stream; rewind before every read attempt.
-        df = pd.read_excel(uploaded_file, dtype=object, keep_default_na=False)
-        return df, "Unprotected (Direct)"
-    except Exception:
-        # Not readable as a plain workbook - most likely it's encrypted. Fall through to password attempts.
-        pass
+    if isinstance(uploaded_file, (bytes, bytearray)):
+        raw_bytes = bytes(uploaded_file)
+    else:
+        uploaded_file.seek(0)
+        raw_bytes = uploaded_file.read()
 
-    # --- Attempt 2: try each known password in turn ---------------------
-    for password in PASSWORDS:
-        decrypted_path = None
+    if not raw_bytes:
+        return None, None
+
+    magic = raw_bytes[:4]
+
+    # Case 1: Standard unencrypted .xlsx (ZIP container starts with PK).
+    if magic == b"PK\x03\x04":
         try:
-            uploaded_file.seek(0)
-
-            office_file = msoffcrypto.OfficeFile(uploaded_file)
-            office_file.load_key(password=password)  # Raises if the password is wrong.
-
-            # msoffcrypto needs to write the decrypted bytes somewhere before pandas can read them,
-            # so we decrypt into a throwaway temp file and clean it up in `finally`.
-            with tempfile.NamedTemporaryFile(delete=False, suffix=".xlsx") as tmp:
-                office_file.decrypt(tmp)
-                decrypted_path = tmp.name
-
-            df = pd.read_excel(decrypted_path, dtype=object, keep_default_na=False)
-            return df, password
-
+            return _read_excel_from_bytes(raw_bytes), "Unprotected (Direct)"
         except Exception:
-            # Wrong password (or some other decrypt/read failure) - try the next candidate.
-            continue
+            return None, None
 
-        finally:
-            # Always scrub the temp file, whether decryption succeeded or failed.
-            if decrypted_path and os.path.exists(decrypted_path):
-                os.remove(decrypted_path)
+    # Case 2: OLE2 compound document (ÐÏà) — encrypted .xlsx/.xls OR plain legacy .xls.
+    if magic == b"\xd0\xcf\x11\xe0":
+        df, used_pw = _decrypt_ole2_in_memory(raw_bytes)
+        if df is not None:
+            return df, used_pw
+        try:
+            return _read_excel_from_bytes(raw_bytes), "Unprotected (Direct)"
+        except Exception:
+            return None, None
 
-    # Exhausted every option - unprotected read failed and no password matched.
-    return None, None
+    # Case 3: Any other header — try direct read first, then in-memory decryption.
+    try:
+        return _read_excel_from_bytes(raw_bytes), "Unprotected (Direct)"
+    except Exception:
+        return _decrypt_ole2_in_memory(raw_bytes)
 
 
 def load_gmr_file(gmr_file):
     """Loads GMR file directly or decrypts if password protected."""
     if gmr_file is None:
         return None
-    df, _ = decrypt_and_load(gmr_file)  # Reuse the same open/decrypt logic; we don't care which password worked.
+    df, _ = decrypt_and_load(gmr_file)
     return df
 
 
@@ -867,43 +1066,42 @@ def apply_gmr_lookup(df, gmr_df):
             module_key[df["UserType"].astype(str).str.strip() == "Moderator"]
         )
 
-        def keep_semester_marks(idx):
-            u_type = str(df.loc[idx, "UserType"]).strip()
-            if u_type == "Moderator":
-                return raw_semester_marks.loc[idx]
-            if u_type == "Examiner" and module_key.loc[idx] not in moderator_module_keys:
-                return raw_semester_marks.loc[idx]
-            return ""
-
-        df["Semester Marks"] = [keep_semester_marks(i) for i in df.index]
+        df["Semester Marks"] = [
+            raw_sem if (u_type == "Moderator" or (u_type == "Examiner" and m_key not in moderator_module_keys)) else ""
+            for u_type, m_key, raw_sem in zip(
+                df["UserType"].astype(str).str.strip().tolist(),
+                module_key.tolist(),
+                raw_semester_marks.tolist(),
+            )
+        ]
 
     # 4. Calculate Total Marks Obtained = TotalObtainedScore (exam script) + Internal Marks (GMR).
-    def compute_total_obtained(row):
-        tot_score = row.get("TotalObtainedScore", "")
-        int_marks = row.get("Internal Marks", "")
-
+    tot_scores_list = df["TotalObtainedScore"].tolist() if "TotalObtainedScore" in df.columns else [""] * len(df)
+    int_marks_list = df["Internal Marks"].tolist()
+    total_obtained_list = []
+    for tot_score, int_marks in zip(tot_scores_list, int_marks_list):
+        tot_s = str(tot_score).strip()
+        int_s = str(int_marks).strip()
+        if tot_s == "" and int_s == "":
+            total_obtained_list.append("")
+            continue
         try:
-            val_tot = float(str(tot_score).strip())
+            val_tot = float(tot_s)
         except (ValueError, TypeError):
             val_tot = 0.0
-
         try:
-            cleaned_int_marks = re.sub(r"^\+\s*", "", str(int_marks).strip())
-            val_int = float(cleaned_int_marks)
+            val_int = float(int_s[1:].lstrip() if int_s.startswith("+") else int_s)
         except (ValueError, TypeError):
             val_int = 0.0
+        total_obtained_list.append(val_tot + val_int)
 
-        if str(tot_score).strip() == "" and str(int_marks).strip() == "":
-            return ""
-
-        return val_tot + val_int
-
-    df["Total Marks Obtained"] = df.apply(compute_total_obtained, axis=1)
+    df["Total Marks Obtained"] = total_obtained_list
 
     # 5. Calculate Grade from the newly computed Total Marks Obtained / Total Max Marks.
-    df["Grade"] = df.apply(
-        lambda r: calculate_grade(r["Total Marks Obtained"], r["Total Max Marks"]), axis=1
-    )
+    df["Grade"] = [
+        calculate_grade(obt, mx)
+        for obt, mx in zip(total_obtained_list, df["Total Max Marks"].tolist())
+    ]
 
     return df
 
@@ -922,6 +1120,38 @@ def calculate_paper_max_marks(df):
     return total_q_max
 
 
+def _build_index_groups(values):
+    """Groups row positions 0..N-1 by value while preserving first-seen order."""
+    groups = {}
+    for idx, val in enumerate(values):
+        key = ("__NAN__",) if (isinstance(val, float) and math.isnan(val)) else val
+        groups.setdefault(key, []).append(idx)
+    return list(groups.values())
+
+
+def _resolve_baseline_pos(group_positions, ut_list, user_type, reval_mode=False):
+    """Fast list-based equivalent of _get_baseline_row() returning baseline row position or None."""
+    u_type = user_type
+    if u_type == "Examiner":
+        return None
+    if not reval_mode:
+        candidates = ("Examiner",)
+    elif u_type == "Moderator":
+        candidates = ("Examiner",)
+    elif u_type == "Reval 1":
+        candidates = ("Moderator", "Examiner")
+    elif u_type == "Reval 2":
+        candidates = ("Reval 1", "Moderator", "Examiner")
+    else:
+        candidates = ("Examiner",)
+
+    for cand in candidates:
+        for pos in group_positions:
+            if ut_list[pos] == cand:
+                return pos
+    return None
+
+
 def calculate_moderator_change_pct(df, reval_mode=False):
     """
     Calculates Change % using Semester Total Max Marks (with fallback chain):
@@ -932,37 +1162,43 @@ def calculate_moderator_change_pct(df, reval_mode=False):
       and Reval 2 (vs Reval 1, fallback Moderator -> Examiner).
     """
     df = df.copy()
-    df["Change %"] = pd.Series([""] * len(df), index=df.index, dtype="object")
+    n_rows = len(df)
+    change_vals = [""] * n_rows
 
     if "PRNNumber" not in df.columns or "UserType" not in df.columns or "TotalObtainedScore" not in df.columns:
+        df["Change %"] = pd.Series(change_vals, index=df.index, dtype="object")
         return df
 
     paper_q_max = calculate_paper_max_marks(df)
     target_types = ("Moderator", "Reval 1", "Reval 2") if reval_mode else ("Moderator",)
 
-    for _, group in df.groupby("PRNNumber", dropna=False):
-        ut_series = group["UserType"].astype(str).str.strip()
+    ut_list = [str(v).strip() for v in df["UserType"].tolist()]
+    tot_list = df["TotalObtainedScore"].tolist()
+    sem_max_list = df["Semester Total Max Marks"].tolist() if "Semester Total Max Marks" in df.columns else [""] * n_rows
+    tot_max_list = df["Total Max Marks"].tolist() if "Total Max Marks" in df.columns else [""] * n_rows
 
+    for group_positions in _build_index_groups(df["PRNNumber"].tolist()):
         for u_type in target_types:
-            review_rows = group[ut_series == u_type]
-            if review_rows.empty:
+            review_pos = None
+            for pos in group_positions:
+                if ut_list[pos] == u_type:
+                    review_pos = pos
+                    break
+            if review_pos is None:
                 continue
 
-            _, base_row = _get_baseline_row(group, u_type, reval_mode=reval_mode)
-            if base_row is None:
+            base_pos = _resolve_baseline_pos(group_positions, ut_list, u_type, reval_mode=reval_mode)
+            if base_pos is None:
                 continue
-
-            review_idx = review_rows.index[0]
-            review_row = review_rows.iloc[0]
 
             try:
-                base_score = float(base_row["TotalObtainedScore"])
-                rev_score = float(review_row["TotalObtainedScore"])
+                base_score = float(tot_list[base_pos])
+                rev_score = float(tot_list[review_pos])
 
                 # Denominator selection, in priority order:
                 # 1. Semester Total Max Marks (VGMR or predicted !value!).
                 sem_max_marks = 0.0
-                sem_max_val = str(review_row.get("Semester Total Max Marks", "")).strip().strip("!")
+                sem_max_val = str(sem_max_list[review_pos]).strip().strip("!")
                 if sem_max_val != "":
                     try:
                         sem_max_marks = float(sem_max_val)
@@ -971,7 +1207,7 @@ def calculate_moderator_change_pct(df, reval_mode=False):
 
                 # 2. Fallback to Total Max Marks.
                 if sem_max_marks <= 0:
-                    tot_max_val = str(review_row.get("Total Max Marks", "")).strip()
+                    tot_max_val = str(tot_max_list[review_pos]).strip()
                     if tot_max_val != "":
                         try:
                             sem_max_marks = float(tot_max_val)
@@ -983,11 +1219,11 @@ def calculate_moderator_change_pct(df, reval_mode=False):
                     sem_max_marks = paper_q_max
 
                 if sem_max_marks > 0:
-                    change_pct = ((rev_score - base_score) / sem_max_marks) * 100.0
-                    df.loc[review_idx, "Change %"] = round(change_pct, 2)
+                    change_vals[review_pos] = round(((rev_score - base_score) / sem_max_marks) * 100.0, 2)
             except (ValueError, TypeError):
                 continue
 
+    df["Change %"] = pd.Series(change_vals, index=df.index, dtype="object")
     return df
 
 
@@ -1021,64 +1257,62 @@ def reorder_gmr_columns(df):
 # STEP 2B: PROCESS DATA FOR OUTPUT EXCEL DOWNLOAD
 # ==================================================
 def process_data_for_download(df, include_all_usertypes=False):
-    """Applies download-specific transformations to DataFrame."""
+    """Applies download-specific transformations to DataFrame (vectorized / list-based)."""
     download_df = df.copy()
 
     if not include_all_usertypes:
         # --- "Standard" export: only Examiner + (filtered) Moderator rows ---
         if "UserType" in download_df.columns:
-            reval_mask = download_df["UserType"].astype(str).str.strip().str.lower().isin(["reval 1", "reval 2"])
-            download_df = download_df[~reval_mask]
+            ut_lower = download_df["UserType"].astype(str).str.strip().str.lower()
+            download_df = download_df[~ut_lower.isin(["reval 1", "reval 2"])]
 
         if "PRNNumber" in download_df.columns and "UserType" in download_df.columns:
-            moderator_prns = set(
-                download_df[download_df["UserType"].astype(str).str.strip().str.lower() == "moderator"]["PRNNumber"]
-            )
-
-            def filter_rows(row):
-                prn = row["PRNNumber"]
-                u_type = str(row["UserType"]).strip().lower()
-                if prn in moderator_prns:
-                    return u_type == "moderator"
-                return True
-
-            download_df = download_df[download_df.apply(filter_rows, axis=1)]
+            ut_lower = download_df["UserType"].astype(str).str.strip().str.lower()
+            moderator_prns = set(download_df.loc[ut_lower == "moderator", "PRNNumber"])
+            keep_mask = (~download_df["PRNNumber"].isin(moderator_prns)) | (ut_lower == "moderator")
+            download_df = download_df[keep_mask]
 
     # Replace "AB" in TotalObtainedScore with a human-readable label based on attendance.
     if "TotalObtainedScore" in download_df.columns:
-        def adjust_score(row):
-            score = str(row["TotalObtainedScore"]).strip()
-            attendance = str(row.get("MarkAttendance", "")).strip().upper()
-
+        scores_raw = download_df["TotalObtainedScore"].tolist()
+        att_raw = (
+            download_df["MarkAttendance"].tolist()
+            if "MarkAttendance" in download_df.columns
+            else [""] * len(download_df)
+        )
+        adjusted = []
+        for s_val, a_val in zip(scores_raw, att_raw):
+            score = str(s_val).strip()
             if score.upper() == "AB":
-                if attendance == "UFM":
-                    return "UFM"
-                return "ABSENT"
-            return score
-
-        download_df["TotalObtainedScore"] = download_df.apply(adjust_score, axis=1)
+                adjusted.append("UFM" if str(a_val).strip().upper() == "UFM" else "ABSENT")
+            else:
+                adjusted.append(score)
+        download_df["TotalObtainedScore"] = adjusted
 
     # Drop Unwanted Columns - which set depends on which export flavour this is.
     cols_to_remove = COLUMNS_TO_DROP_FORMATTED if include_all_usertypes else COLUMNS_TO_DROP_STANDARD
     download_df = download_df.drop(columns=cols_to_remove, errors="ignore")
 
     # Rename Columns to the labels expected in the exported file.
+    rename_map = {}
     if "Subject Name-Subject code" in download_df.columns:
-        download_df = download_df.rename(columns={"Subject Name-Subject code": "Subject code"})
-
+        rename_map["Subject Name-Subject code"] = "Subject code"
     if "PRNNumber" in download_df.columns:
-        download_df = download_df.rename(columns={"PRNNumber": "SAP ID"})
+        rename_map["PRNNumber"] = "SAP ID"
+    if rename_map:
+        download_df = download_df.rename(columns=rename_map)
 
     # Formatted / Consolidated exports only: place ExamAssingment_ID immediately after SAP ID
     if include_all_usertypes and "ExamAssingment_ID" in download_df.columns and "SAP ID" in download_df.columns:
-        download_df["ExamAssingment_ID"] = download_df["ExamAssingment_ID"].apply(
-            lambda v: int(float(str(v).strip())) if re.fullmatch(r"\s*\d+(\.0+)?\s*", str(v)) else v
-        )
+        download_df["ExamAssingment_ID"] = [
+            int(float(str(v).strip())) if _RE_INT_STR.fullmatch(str(v)) else v
+            for v in download_df["ExamAssingment_ID"].tolist()
+        ]
         ordered = [c for c in download_df.columns if c != "ExamAssingment_ID"]
         ordered.insert(ordered.index("SAP ID") + 1, "ExamAssingment_ID")
         download_df = download_df[ordered]
 
-    if "Excluded Extra Marks" in download_df.columns:
+    if include_all_usertypes and "Excluded Extra Marks" in download_df.columns:
         ordered = [c for c in download_df.columns if c != "Excluded Extra Marks"]
         if "Change %" in ordered:
             ordered.insert(ordered.index("Change %") + 1, "Excluded Extra Marks")
@@ -1092,7 +1326,7 @@ def process_data_for_download(df, include_all_usertypes=False):
 
     # Make SrNo Continuous (1, 2, 3, ...) since rows may have been dropped/filtered above.
     if "SrNo" in download_df.columns:
-        download_df["SrNo"] = download_df.index + 1
+        download_df["SrNo"] = range(1, len(download_df) + 1)
 
     return download_df
 
@@ -1326,22 +1560,28 @@ def score_change_summary(df, review_type, reval_mode=False):
     """
     increased = decreased = unchanged = 0
 
-    if "TotalObtainedScore" not in df.columns or "UserType" not in df.columns:
+    if "TotalObtainedScore" not in df.columns or "UserType" not in df.columns or "PRNNumber" not in df.columns:
         return increased, decreased, unchanged
 
-    for _, group in df.groupby("PRNNumber", dropna=False):
-        ut_series = group["UserType"].astype(str).str.strip()
-        review_rows = group[ut_series == review_type]
-        if review_rows.empty:
+    ut_list = [str(v).strip() for v in df["UserType"].tolist()]
+    tot_list = df["TotalObtainedScore"].tolist()
+
+    for group_positions in _build_index_groups(df["PRNNumber"].tolist()):
+        review_pos = None
+        for pos in group_positions:
+            if ut_list[pos] == review_type:
+                review_pos = pos
+                break
+        if review_pos is None:
             continue
 
-        _, base_row = _get_baseline_row(group, review_type, reval_mode=reval_mode)
-        if base_row is None:
+        base_pos = _resolve_baseline_pos(group_positions, ut_list, review_type, reval_mode=reval_mode)
+        if base_pos is None:
             continue
 
         try:
-            base_score = float(base_row["TotalObtainedScore"])
-            review_score = float(review_rows.iloc[0]["TotalObtainedScore"])
+            base_score = float(tot_list[base_pos])
+            review_score = float(tot_list[review_pos])
         except (TypeError, ValueError):
             continue
 
@@ -1398,10 +1638,12 @@ def build_paper_info(df):
     return f"{semester}  -  {subject_code}  -  {subject_name}"
 
 
-def generate_output_filename(df, idx=1, prefix=""):
-    """Generates dynamic Excel filename."""
+def generate_output_filename(df, idx=1, prefix="", include_date=True):
+    """Generates dynamic Excel filename (with optional DD-MM-YY date suffix)."""
+    date_suffix = f"_{datetime.now().strftime('%d-%m-%y')}" if include_date else ""
+
     if df.empty:
-        return f"{prefix}Questionwise_Output_{idx}_{datetime.now().strftime('%d-%m-%y')}.xlsx"
+        return f"{prefix}Questionwise_Output_{idx}{date_suffix}.xlsx"
 
     subject_name = str(df.iloc[0].get("SubjectName", "Subject")).strip()
     semester_raw = str(df.iloc[0].get("Semester", "Semester")).strip()
@@ -1409,9 +1651,8 @@ def generate_output_filename(df, idx=1, prefix=""):
     semester_short = re.sub(r"(?i)\bsemester\b", "Sem", semester_raw).strip()
 
     unique_prns = df["PRNNumber"].nunique() if "PRNNumber" in df.columns else len(df)
-    date_str = datetime.now().strftime("%d-%m-%y")
 
-    filename = f"{prefix}{subject_name}_{semester_short}_{unique_prns}_{date_str}.xlsx"
+    filename = f"{prefix}{subject_name}_{semester_short}_{unique_prns}{date_suffix}.xlsx"
     return filename
 
 
@@ -1494,12 +1735,33 @@ def _center_column_indices(cols, explicit_center_names):
     return set(indices)
 
 
-def _autosize_or_fixed_width_columns(worksheet, fixed_width_cols=None, fixed_width=15):
+def _autosize_or_fixed_width_columns(
+    worksheet, fixed_width_cols=None, fixed_width=15, df=None, padding=3, min_width=10
+):
     """
     Sets a fixed width for any column named in `fixed_width_cols`; every other
-    column auto-sizes to fit its longest cell value (+3 padding, 10 minimum).
+    column auto-sizes to fit its longest cell value (+`padding`, `min_width` minimum).
+    When `df` is supplied, widths are computed directly from the DataFrame without
+    walking openpyxl cell objects.
     """
     fixed_width_cols = fixed_width_cols or set()
+    if df is not None:
+        cols = df.columns.tolist()
+        for col_idx, col_name in enumerate(cols, start=1):
+            col_letter = get_column_letter(col_idx)
+            col_name_str = str(col_name).strip()
+            if col_name_str in fixed_width_cols:
+                worksheet.column_dimensions[col_letter].width = fixed_width
+            else:
+                max_len = len(col_name_str)
+                for val in df[col_name].tolist():
+                    if val is not None:
+                        v_len = len(str(val))
+                        if v_len > max_len:
+                            max_len = v_len
+                worksheet.column_dimensions[col_letter].width = max(max_len + padding, min_width)
+        return
+
     for col in worksheet.columns:
         col_letter = get_column_letter(col[0].column)
         col_name = str(col[0].value).strip()
@@ -1510,75 +1772,104 @@ def _autosize_or_fixed_width_columns(worksheet, fixed_width_cols=None, fixed_wid
             max_len = 0
             for cell in col:
                 if cell.value is not None:
-                    max_len = max(max_len, len(str(cell.value)))
-            worksheet.column_dimensions[col_letter].width = max(max_len + 3, 10)
+                    v_len = len(str(cell.value))
+                    if v_len > max_len:
+                        max_len = v_len
+            worksheet.column_dimensions[col_letter].width = max(max_len + padding, min_width)
 
 
-def _apply_grid_styling(worksheet, cols, center_col_indices, total_score_col_idx,
-                         download_df=None, user_type_col_idx=None, row_fills_by_type=None):
+def _apply_grid_styling(
+    worksheet,
+    cols,
+    center_col_indices,
+    total_score_col_idx,
+    download_df=None,
+    user_type_col_idx=None,
+    row_fills_by_type=None,
+    header_height=None,
+    data_row_height=None,
+):
     """
     Applies the shared per-cell formatting pass used by every exported sheet:
-      - thin border on every cell
+      - thin border on every cell (shared Border instance)
       - bold, grey, wrapped & centered header row (row 1)
-      - bold font on the 'TotalObtainedScore' column
-      - center alignment on any column flagged in `center_col_indices`
-      - (formatted sheets only) row fill mapped by lowercase UserType from
-        `row_fills_by_type` (e.g., Moderator light green; in Revaluation mode
-        also Reval 1 pastel purple and Reval 2 pastel orange).
+      - bold font on the 'TotalObtainedScore' column (shared Font instance)
+      - center alignment on `center_col_indices`, vertical-middle on all other data cells
+      - optional row heights set in the same pass (eliminating a second full-sheet traversal)
+      - (formatted sheets only) row fill mapped by lowercase UserType from `row_fills_by_type`.
     """
     thin_border = _thin_border()
+    bold_font = Font(bold=True)
     grey_fill = PatternFill(start_color="D9D9D9", end_color="D9D9D9", fill_type="solid")
     center_wrap_align = Alignment(horizontal="center", vertical="center", wrap_text=True)
     center_align = Alignment(horizontal="center", vertical="center")
+    vcenter_align = Alignment(vertical="center")
 
-    for row in worksheet.iter_rows(min_row=1, max_row=worksheet.max_row,
-                                    min_col=1, max_col=worksheet.max_column):
+    ut_lower_list = None
+    if row_fills_by_type and user_type_col_idx is not None and download_df is not None:
+        ut_lower_list = [str(v).strip().lower() for v in download_df["UserType"].tolist()]
+
+    n_data = len(ut_lower_list) if ut_lower_list is not None else 0
+    row_dims = worksheet.row_dimensions
+
+    for row in worksheet.iter_rows(
+        min_row=1, max_row=worksheet.max_row, min_col=1, max_col=worksheet.max_column
+    ):
+        r_num = row[0].row
+        if r_num == 1:
+            if header_height is not None:
+                row_dims[1].height = header_height
+            for cell in row:
+                cell.border = thin_border
+                cell.font = bold_font
+                cell.fill = grey_fill
+                cell.alignment = center_wrap_align
+            continue
+
+        if data_row_height is not None:
+            row_dims[r_num].height = data_row_height
+
         row_fill = None
-        if row_fills_by_type and user_type_col_idx is not None and download_df is not None:
-            row_idx = row[0].row - 2  # Excel row 2 == DataFrame index 0 (row 1 is the header).
-            if 0 <= row_idx < len(download_df):
-                u_type = str(download_df.iloc[row_idx].get("UserType", "")).strip().lower()
-                row_fill = row_fills_by_type.get(u_type)
+        if ut_lower_list is not None:
+            row_idx = r_num - 2
+            if 0 <= row_idx < n_data:
+                row_fill = row_fills_by_type.get(ut_lower_list[row_idx])
 
         for cell in row:
             cell.border = thin_border
-
-            if cell.row == 1:
-                cell.font = Font(bold=True)
-                cell.fill = grey_fill
-                cell.alignment = center_wrap_align
-            else:
-                if row_fill is not None:
-                    cell.fill = row_fill
-                if total_score_col_idx and cell.column == total_score_col_idx:
-                    cell.font = Font(bold=True)
-
-            if cell.row > 1 and cell.column in center_col_indices:
-                cell.alignment = center_align
+            if row_fill is not None:
+                cell.fill = row_fill
+            if total_score_col_idx and cell.column == total_score_col_idx:
+                cell.font = bold_font
+            cell.alignment = center_align if cell.column in center_col_indices else vcenter_align
 
 
-def _apply_header_highlight_fills(worksheet, cols, orange_header_cols, dark_grey_header_cols):
+def _apply_header_highlight_fills(worksheet, cols, orange_header_cols, dark_grey_header_cols, col_idx_map=None):
     """
     Overrides the default grey header-row fill (set by _apply_grid_styling)
     for specific header cells only:
       - `orange_header_cols` get a medium orange, 60% lighter fill (FCE4D6)
       - `dark_grey_header_cols` get a 35% darker grey fill (999999)
     """
+    col_idx_map = col_idx_map or {c: i + 1 for i, c in enumerate(cols)}
     orange_fill = PatternFill(start_color="FCE4D6", end_color="FCE4D6", fill_type="solid")
     dark_grey_fill = PatternFill(start_color="999999", end_color="999999", fill_type="solid")
 
     for col_name in orange_header_cols:
-        if col_name in cols:
-            col_idx = cols.index(col_name) + 1
+        col_idx = col_idx_map.get(col_name)
+        if col_idx is not None:
             worksheet.cell(row=1, column=col_idx).fill = orange_fill
 
     for col_name in dark_grey_header_cols:
-        if col_name in cols:
-            col_idx = cols.index(col_name) + 1
+        col_idx = col_idx_map.get(col_name)
+        if col_idx is not None:
             worksheet.cell(row=1, column=col_idx).fill = dark_grey_fill
 
 
-def _apply_change_highlighting_and_group_borders(worksheet, download_df, cols, bright_green_font, red_font, reval_mode=False):
+def _apply_change_highlighting_and_group_borders(
+    worksheet, download_df, cols, bright_green_font, red_font, reval_mode=False,
+    col_idx_map=None, col_data=None, sap_groups=None, ut_list=None
+):
     """
     For every student (grouped by 'SAP ID'), compares each reviewer row
     (Moderator / Reval 1 / Reval 2) against its baseline row and:
@@ -1587,122 +1878,116 @@ def _apply_change_highlighting_and_group_borders(worksheet, download_df, cols, b
         dropped or a mark disappeared
       - draws a medium-thickness bottom border under the student's last row
         so each student's block is visually separated on the sheet
-
-    Baseline selection:
-      - Moderation Analysis (reval_mode=False): always Examiner (frozen legacy).
-      - Revaluation Analysis (reval_mode=True):
-        * Moderator vs Examiner
-        * Reval 1 vs Moderator (or Examiner if no Moderator row)
-        * Reval 2 vs Reval 1 (fallback Moderator -> Examiner)
     """
     if "UserType" not in download_df.columns or "SAP ID" not in download_df.columns:
         return
 
+    col_idx_map = col_idx_map or {c: i + 1 for i, c in enumerate(cols)}
+    col_data = col_data or {c: download_df[c].tolist() for c in cols}
+    ut_list = ut_list if ut_list is not None else [str(v).strip() for v in col_data["UserType"]]
+    sap_groups = sap_groups if sap_groups is not None else _build_index_groups(col_data["SAP ID"])
+
     thin_side = Side(style="thin", color="000000")
     medium_side = Side(style="medium", color="000000")
+    group_bottom_border = Border(left=thin_side, right=thin_side, top=thin_side, bottom=medium_side)
 
     # Includes TotalObtainedScore intentionally so it receives green/red font highlighting too.
-    question_cols = [c for c in download_df.columns if c not in FIXED_COLUMNS and c not in COLUMNS_TO_DROP_FORMATTED]
+    non_q_set = set(FIXED_COLUMNS) | set(COLUMNS_TO_DROP_FORMATTED)
+    q_col_specs = [(col_idx_map[c], col_data[c]) for c in cols if c not in non_q_set]
 
-    for _, group in download_df.groupby("SAP ID", dropna=False):
+    grade_col_idx = col_idx_map.get("Grade")
+    grade_data = col_data.get("Grade")
+    tot_obt_col_idx = col_idx_map.get("Total Marks Obtained")
+    tot_obt_data = col_data.get("Total Marks Obtained")
+    chg_col_idx = col_idx_map.get("Change %")
+    chg_data = col_data.get("Change %")
+
+    max_col = worksheet.max_column
+
+    for group_positions in sap_groups:
         if not reval_mode:
-            examiner_rows = group[group["UserType"].astype(str).str.strip() == "Examiner"]
-            if examiner_rows.empty:
+            if not any(ut_list[p] == "Examiner" for p in group_positions):
                 continue
 
-        for row_idx in group.index:
-            u_type = str(download_df.loc[row_idx, "UserType"]).strip()
+        for row_idx in group_positions:
+            u_type = ut_list[row_idx]
             if u_type == "Examiner":
                 continue
 
-            _, base_row = _get_baseline_row(group, u_type, reval_mode=reval_mode)
-            if base_row is None:
+            base_idx = _resolve_baseline_pos(group_positions, ut_list, u_type, reval_mode=reval_mode)
+            if base_idx is None:
                 continue
 
-            excel_row_num = row_idx + 2  # +1 for header row, +1 for 1-based Excel rows.
+            excel_row_num = row_idx + 2
 
             # --- Question-wise marks (and TotalObtainedScore) ---
-            for q_col in question_cols:
-                if q_col not in download_df.columns:
-                    continue
-                col_idx = cols.index(q_col) + 1
-                base_val_str = str(base_row[q_col]).strip()
-                cur_val_str = str(download_df.loc[row_idx, q_col]).strip()
-
+            for c_idx, q_vals in q_col_specs:
+                base_val_str = str(q_vals[base_idx]).strip()
                 if base_val_str == "" or base_val_str.upper() == "NA":
                     continue
 
-                cell = worksheet.cell(row=excel_row_num, column=col_idx)
-
+                cur_val_str = str(q_vals[row_idx]).strip()
                 if cur_val_str == "" or cur_val_str.upper() == "NA":
-                    cell.font = red_font
+                    worksheet.cell(row=excel_row_num, column=c_idx).font = red_font
                     continue
 
                 try:
                     base_val = float(base_val_str)
                     cur_val = float(cur_val_str)
                     if cur_val > base_val:
-                        cell.font = bright_green_font
+                        worksheet.cell(row=excel_row_num, column=c_idx).font = bright_green_font
                     elif cur_val < base_val:
-                        cell.font = red_font
+                        worksheet.cell(row=excel_row_num, column=c_idx).font = red_font
                 except (ValueError, TypeError):
                     pass
 
             # --- Grade (rank comparison) ---
-            if "Grade" in download_df.columns:
-                grade_col_idx = cols.index("Grade") + 1
-                base_grade = str(base_row.get("Grade", "")).strip().upper()
-                cur_grade = str(download_df.loc[row_idx, "Grade"]).strip().upper()
-
+            if grade_col_idx is not None:
+                base_grade = str(grade_data[base_idx]).strip().upper()
+                cur_grade = str(grade_data[row_idx]).strip().upper()
                 if base_grade in GRADE_RANKS and cur_grade in GRADE_RANKS:
-                    cell = worksheet.cell(row=excel_row_num, column=grade_col_idx)
                     if GRADE_RANKS[cur_grade] > GRADE_RANKS[base_grade]:
-                        cell.font = bright_green_font
+                        worksheet.cell(row=excel_row_num, column=grade_col_idx).font = bright_green_font
                     elif GRADE_RANKS[cur_grade] < GRADE_RANKS[base_grade]:
-                        cell.font = red_font
+                        worksheet.cell(row=excel_row_num, column=grade_col_idx).font = red_font
 
             # --- Total Marks Obtained ---
-            if "Total Marks Obtained" in download_df.columns:
-                tot_obt_col_idx = cols.index("Total Marks Obtained") + 1
-                base_tot_str = str(base_row.get("Total Marks Obtained", "")).strip()
-                cur_tot_str = str(download_df.loc[row_idx, "Total Marks Obtained"]).strip()
-
+            if tot_obt_col_idx is not None:
+                base_tot_str = str(tot_obt_data[base_idx]).strip()
+                cur_tot_str = str(tot_obt_data[row_idx]).strip()
                 if base_tot_str != "" and cur_tot_str != "":
-                    cell = worksheet.cell(row=excel_row_num, column=tot_obt_col_idx)
                     try:
                         base_tot = float(base_tot_str)
                         cur_tot = float(cur_tot_str)
                         if cur_tot > base_tot:
-                            cell.font = bright_green_font
+                            worksheet.cell(row=excel_row_num, column=tot_obt_col_idx).font = bright_green_font
                         elif cur_tot < base_tot:
-                            cell.font = red_font
+                            worksheet.cell(row=excel_row_num, column=tot_obt_col_idx).font = red_font
                     except (ValueError, TypeError):
                         pass
 
             # --- Change % (sign-based) ---
-            if "Change %" in download_df.columns:
-                chg_col_idx = cols.index("Change %") + 1
-                chg_str = str(download_df.loc[row_idx, "Change %"]).strip()
-
+            if chg_col_idx is not None:
+                chg_str = str(chg_data[row_idx]).strip()
                 if chg_str != "":
-                    cell = worksheet.cell(row=excel_row_num, column=chg_col_idx)
                     try:
                         chg_val = float(chg_str)
                         if chg_val > 0:
-                            cell.font = bright_green_font
+                            worksheet.cell(row=excel_row_num, column=chg_col_idx).font = bright_green_font
                         elif chg_val < 0:
-                            cell.font = red_font
+                            worksheet.cell(row=excel_row_num, column=chg_col_idx).font = red_font
                     except (ValueError, TypeError):
                         pass
 
         # Thick bottom border under this student's last row, marking the end of their block.
-        last_row_idx = group.index[-1] + 2
-        for c_idx in range(1, worksheet.max_column + 1):
-            cell = worksheet.cell(row=last_row_idx, column=c_idx)
-            cell.border = Border(left=thin_side, right=thin_side, top=cell.border.top, bottom=medium_side)
+        last_row_num = group_positions[-1] + 2
+        for c_idx in range(1, max_col + 1):
+            worksheet.cell(row=last_row_num, column=c_idx).border = group_bottom_border
 
 
-def _apply_semester_marks_highlighting(worksheet, download_df, cols, green_fill, red_fill):
+def _apply_semester_marks_highlighting(
+    worksheet, download_df, cols, green_fill, red_fill, col_idx_map=None, col_data=None
+):
     """
     For every row where 'Semester Marks' is populated (Moderator rows, or an
     Examiner row with no corresponding Moderator record), compares it against
@@ -1711,26 +1996,30 @@ def _apply_semester_marks_highlighting(worksheet, download_df, cols, green_fill,
     if "Semester Marks" not in download_df.columns or "TotalObtainedScore" not in download_df.columns:
         return
 
-    sem_col_idx = cols.index("Semester Marks") + 1
+    col_idx_map = col_idx_map or {c: i + 1 for i, c in enumerate(cols)}
+    col_data = col_data or {c: download_df[c].tolist() for c in cols}
 
-    for row_idx in download_df.index:
-        sem_val_str = str(download_df.loc[row_idx, "Semester Marks"]).strip()
+    sem_col_idx = col_idx_map["Semester Marks"]
+    sem_vals = col_data["Semester Marks"]
+    tot_vals = col_data["TotalObtainedScore"]
+    yellow_bold_font = Font(bold=True, color="FFFF00")
+
+    for row_idx, (sem_raw, tot_raw) in enumerate(zip(sem_vals, tot_vals)):
+        sem_val_str = str(sem_raw).strip()
         if sem_val_str == "" or sem_val_str.upper() == "NA":
             continue
 
-        tot_val_str = str(download_df.loc[row_idx, "TotalObtainedScore"]).strip()
+        tot_val_str = str(tot_raw).strip()
         try:
-            sem_val = float(re.sub(r"^\+\s*", "", sem_val_str))
+            sem_val = float(sem_val_str[1:].lstrip() if sem_val_str.startswith("+") else sem_val_str)
             tot_val = float(tot_val_str)
         except (ValueError, TypeError):
             continue
 
-        excel_row_num = row_idx + 2
-        cell = worksheet.cell(row=excel_row_num, column=sem_col_idx)
         if sem_val != tot_val:
+            cell = worksheet.cell(row=row_idx + 2, column=sem_col_idx)
             cell.fill = red_fill
-            f = cell.font
-            cell.font = Font(name=f.name, size=f.size, bold=True, italic=f.italic, color="FFFF00")
+            cell.font = yellow_bold_font
             cell.comment = Comment(
                 f"Semester Marks ({_fmt_num_clean(sem_val)}) does not match Total Obtained Score ({_fmt_num_clean(tot_val)}).",
                 "Questionwise Checker",
@@ -1739,80 +2028,115 @@ def _apply_semester_marks_highlighting(worksheet, download_df, cols, green_fill,
 
 def _to_float_or_none(value):
     """Parses a cell value (allowing a leading '+') into a float, or None if blank / non-numeric."""
+    if value is None:
+        return None
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return None if math.isnan(value) else float(value)
+    s = str(value).strip()
+    if not s:
+        return None
+    if s[0] == "+":
+        s = s[1:].lstrip()
     try:
-        return float(re.sub(r"^\+\s*", "", str(value).strip()))
+        num = float(s)
+        return None if math.isnan(num) else num
     except (ValueError, TypeError):
         return None
 
 
-def _apply_total_and_grade_validation(worksheet, download_df, cols):
+def _apply_total_and_grade_validation(worksheet, download_df, cols, col_idx_map=None, col_data=None):
     """
     Excel-only validation highlights (red fill + bold yellow font):
       - Total Marks Obtained must equal Semester Marks + Internal Marks
       - Grade must equal the grade derived from Total Marks Obtained / Total Max Marks
     """
+    col_idx_map = col_idx_map or {c: i + 1 for i, c in enumerate(cols)}
+    col_data = col_data or {c: download_df[c].tolist() for c in cols}
+
+    has_total = "Total Marks Obtained" in col_idx_map
+    if not has_total:
+        return
+
+    can_check_total = "Semester Marks" in col_idx_map and "Internal Marks" in col_idx_map
+    can_check_grade = "Grade" in col_idx_map and "Total Max Marks" in col_idx_map
+    if not can_check_total and not can_check_grade:
+        return
+
     red_fill = PatternFill(start_color="FF0000", end_color="FF0000", fill_type="solid")
+    yellow_bold_font = Font(bold=True, color="FFFF00")
 
-    def _flag(row_idx, col_name, note=""):
-        cell = worksheet.cell(row=row_idx + 2, column=cols.index(col_name) + 1)
-        cell.fill = red_fill
-        f = cell.font
-        cell.font = Font(name=f.name, size=f.size, bold=True, italic=f.italic, color="FFFF00")
-        if note:
-            cell.comment = Comment(note, "Questionwise Checker")
+    tot_obt_col_idx = col_idx_map["Total Marks Obtained"]
+    tot_obt_list = col_data["Total Marks Obtained"]
+    sem_list = col_data.get("Semester Marks")
+    int_list = col_data.get("Internal Marks")
+    grade_col_idx = col_idx_map.get("Grade")
+    grade_list = col_data.get("Grade")
+    tot_max_list = col_data.get("Total Max Marks")
 
-    has_total = "Total Marks Obtained" in cols
-    can_check_total = has_total and "Semester Marks" in cols and "Internal Marks" in cols
-    can_check_grade = has_total and "Grade" in cols and "Total Max Marks" in cols
-
-    for row_idx in download_df.index:
-        total_obtained = _to_float_or_none(download_df.loc[row_idx, "Total Marks Obtained"]) if has_total else None
+    for row_idx, raw_tot_obt in enumerate(tot_obt_list):
+        total_obtained = _to_float_or_none(raw_tot_obt)
         if total_obtained is None:
             continue
 
         if can_check_total:
-            semester = _to_float_or_none(str(download_df.loc[row_idx, "Semester Marks"]).strip("!"))
+            semester = _to_float_or_none(str(sem_list[row_idx]).strip("!"))
             if semester is not None:
-                internal = _to_float_or_none(download_df.loc[row_idx, "Internal Marks"])
+                internal = _to_float_or_none(int_list[row_idx])
                 expected_total = semester + (internal or 0.0)
                 if abs(expected_total - total_obtained) > 0.005:
-                    _flag(
-                        row_idx,
-                        "Total Marks Obtained",
+                    cell = worksheet.cell(row=row_idx + 2, column=tot_obt_col_idx)
+                    cell.fill = red_fill
+                    cell.font = yellow_bold_font
+                    cell.comment = Comment(
                         f"Total Marks Obtained ({_fmt_num_clean(total_obtained)}) != Semester Marks + Internal Marks ({_fmt_num_clean(expected_total)}).",
+                        "Questionwise Checker",
                     )
 
         if can_check_grade:
-            shown_grade = str(download_df.loc[row_idx, "Grade"]).strip()
-            expected_grade = calculate_grade(total_obtained, download_df.loc[row_idx, "Total Max Marks"])
-            if shown_grade != "" and expected_grade != "" and shown_grade.upper() != expected_grade.upper():
-                _flag(
-                    row_idx,
-                    "Grade",
-                    f"Grade '{shown_grade}' does not match calculated grade '{expected_grade}' from marks percentage.",
-                )
+            shown_grade = str(grade_list[row_idx]).strip()
+            if shown_grade != "":
+                expected_grade = calculate_grade(total_obtained, tot_max_list[row_idx])
+                if expected_grade != "" and shown_grade.upper() != expected_grade.upper():
+                    cell = worksheet.cell(row=row_idx + 2, column=grade_col_idx)
+                    cell.fill = red_fill
+                    cell.font = yellow_bold_font
+                    cell.comment = Comment(
+                        f"Grade '{shown_grade}' does not match calculated grade '{expected_grade}' from marks percentage.",
+                        "Questionwise Checker",
+                    )
 
 
 def _is_zero_after_marks(baseline_val, reviewer_val):
     """True when the reviewer awarded 0 for a question where the baseline awarded non-zero marks."""
-    try:
-        base_num = float(re.sub(r"^\+\s*", "", str(baseline_val).strip()))
-        rev_num = float(re.sub(r"^\+\s*", "", str(reviewer_val).strip()))
-    except (ValueError, TypeError):
+    base_num = _to_float_or_none(baseline_val)
+    rev_num = _to_float_or_none(reviewer_val)
+    if base_num is None or rev_num is None:
         return False
     return rev_num == 0 and base_num != 0
 
 
+# Pre-allocated PatternFill objects for the 7 SAP ID score-change tiers.
+_SAP_NO_CHANGE_PATTERN = PatternFill(
+    start_color=SAP_NO_CHANGE_FILL, end_color=SAP_NO_CHANGE_FILL, fill_type="solid"
+)
+_SAP_INCREASE_PATTERNS = tuple(
+    PatternFill(start_color=c, end_color=c, fill_type="solid") for c in SAP_INCREASE_FILLS
+)
+_SAP_DECREASE_PATTERNS = tuple(
+    PatternFill(start_color=c, end_color=c, fill_type="solid") for c in SAP_DECREASE_FILLS
+)
+
+
 def _change_fill(diff, change_pct):
     """
-    Picks the SAP ID fill from the Baseline -> Reviewer score change.
+    Picks a pre-allocated SAP ID fill from the Baseline -> Reviewer score change.
     diff > 0  -> pastel green (light/medium/darker by |Change %|)
     diff < 0  -> pastel red   (light/medium/darker by |Change %|)
     diff == 0 -> pastel blue
     A missing/non-numeric Change % falls back to the lightest tier.
     """
     if diff == 0:
-        return PatternFill(start_color=SAP_NO_CHANGE_FILL, end_color=SAP_NO_CHANGE_FILL, fill_type="solid")
+        return _SAP_NO_CHANGE_PATTERN
 
     try:
         magnitude = abs(float(str(change_pct).strip()))
@@ -1821,271 +2145,273 @@ def _change_fill(diff, change_pct):
 
     low, high = CHANGE_TIER_LIMITS
     tier = 0 if magnitude <= low else (1 if magnitude <= high else 2)
-    colour = (SAP_INCREASE_FILLS if diff > 0 else SAP_DECREASE_FILLS)[tier]
-    return PatternFill(start_color=colour, end_color=colour, fill_type="solid")
+    return (_SAP_INCREASE_PATTERNS if diff > 0 else _SAP_DECREASE_PATTERNS)[tier]
 
 
-def _apply_enhanced_formatting(worksheet, download_df, cols, bright_green_font, reval_mode=False, best_k_map=None):
+def _apply_enhanced_formatting(
+    worksheet, download_df, cols, bright_green_font, reval_mode=False, best_k_map=None,
+    col_idx_map=None, col_data=None, sap_groups=None, ut_list=None, precomputed_excluded=None
+):
     """
     Extra formatting pass for the Formatted File / Consolidated Excel. Runs LAST,
     after all existing styling and column auto-sizing:
       - fixed column widths (question columns + SrNo/Subject code/SubjectName/SAP ID/UserType/score)
-      - NA / 0 mismatch yellow fill and NA->marks bright green bold font:
-          * Moderation Analysis (reval_mode=False): Moderator vs Examiner only (frozen legacy).
-          * Revaluation Analysis (reval_mode=True): Moderator vs Examiner, Reval 1 vs Moderator
-            (or Examiner), and Reval 2 vs Reval 1.
-      - Tan fill on rows of students that only have an Examiner row
-      - SAP ID fill by score change:
-          * Moderation Analysis (reval_mode=False): Examiner->Moderator applied across student block.
-          * Revaluation Analysis (reval_mode=True): Row-specific (Option A) SAP ID fill per stage.
-      - Red SAP ID fill on the exact (baseline, reviewer) row pair where NA/0 mismatch occurred
-      - thick vertical borders between main question groups and around the score column
-      - row heights (header 45pt, others 21pt) and vertical-middle alignment (all cells)
-      - excluded sub-question {values} (using precomputed paper-wide best_k_map when provided)
+      - single combined pass over student groups for:
+          * NA / 0 mismatch yellow fill and NA->marks bright green bold font
+          * Tan fill on rows of Examiner-only students
+          * SAP ID fill by score change (student-block in Moderation, row-specific in Revaluation)
+          * Red SAP ID fill on the exact (baseline, reviewer) row pair where NA/0 mismatch occurred
       - Total Marks Obtained / Grade validation highlights (red fill + bold yellow font)
+      - thick vertical borders between main question groups and around the score column
+      - excluded sub-question {values} (reusing precomputed excluded info when provided)
       - predicted Semester Total Max Marks (!number!) bold gray styling
       - rename 'TotalObtainedScore' and 'ExamAssingment_ID' header labels last
     """
+    col_idx_map = col_idx_map or {c: i + 1 for i, c in enumerate(cols)}
+    col_data = col_data or {c: download_df[c].tolist() for c in cols}
     question_cols = _get_pure_question_columns(cols)
 
     # 1. Fixed widths: question-wise mark columns, then the named columns.
     for q_col in question_cols:
-        letter = get_column_letter(cols.index(q_col) + 1)
-        worksheet.column_dimensions[letter].width = QUESTION_COL_WIDTH
+        worksheet.column_dimensions[get_column_letter(col_idx_map[q_col])].width = QUESTION_COL_WIDTH
     for col_name, width in FIXED_COLUMN_WIDTHS.items():
-        if col_name in cols:
-            worksheet.column_dimensions[get_column_letter(cols.index(col_name) + 1)].width = width
+        c_idx = col_idx_map.get(col_name)
+        if c_idx is not None:
+            worksheet.column_dimensions[get_column_letter(c_idx)].width = width
 
-    # 2 & 3. Reviewer vs Baseline "NA" and 0-after-marks handling.
-    red_sap_rows = []   # DataFrame row indices whose SAP ID cell gets the red fill (applied after step 5).
-    if "UserType" in cols and "SAP ID" in cols and question_cols:
+    # 2, 3, 4, 5 & 5b. Combined single pass over student groups.
+    has_sap_and_ut = "UserType" in col_idx_map and "SAP ID" in col_idx_map
+    if has_sap_and_ut:
+        ut_list = ut_list if ut_list is not None else [str(v).strip() for v in col_data["UserType"]]
+        sap_groups = sap_groups if sap_groups is not None else _build_index_groups(col_data["SAP ID"])
+        sap_col_idx = col_idx_map["SAP ID"]
+        max_col = worksheet.max_column
+
         yellow_fill = PatternFill(start_color="FFFF00", end_color="FFFF00", fill_type="solid")
-        checked_types = ("Moderator", "Reval 1", "Reval 2") if reval_mode else ("Moderator",)
-
-        for _, group in download_df.groupby("SAP ID", dropna=False):
-            for row_idx in group.index:
-                u_type = str(download_df.loc[row_idx, "UserType"]).strip()
-                if u_type not in checked_types:
-                    continue
-
-                base_idx, base_row = _get_baseline_row(group, u_type, reval_mode=reval_mode)
-                if base_row is None:
-                    continue
-
-                excel_row_num = row_idx + 2
-                na_hit = False
-
-                for q_col in question_cols:
-                    base_val = str(base_row[q_col]).strip()
-                    rev_val = str(download_df.loc[row_idx, q_col]).strip()
-                    cell = worksheet.cell(row=excel_row_num, column=cols.index(q_col) + 1)
-
-                    if base_val not in ("",) and base_val.upper() != "NA" and (
-                        rev_val.upper() == "NA" or _is_zero_after_marks(base_val, rev_val)
-                    ):
-                        cell.fill = yellow_fill                  # Baseline marked, Reviewer "NA" or 0.
-                        na_hit = True
-                    elif base_val.upper() == "NA" and rev_val != "" and rev_val.upper() != "NA":
-                        cell.font = bright_green_font            # Baseline "NA", Reviewer marked.
-
-                if na_hit:
-                    red_sap_rows.extend([base_idx, row_idx])
-
-    # 4. Examiner-only students (no Moderator / Reval rows) -> Tan fill on the whole row.
-    if "UserType" in cols and "SAP ID" in cols:
         tan_fill = PatternFill(start_color=EXAMINER_ONLY_FILL, end_color=EXAMINER_ONLY_FILL, fill_type="solid")
-        for _, group in download_df.groupby("SAP ID", dropna=False):
-            if set(group["UserType"].astype(str).str.strip()) != {"Examiner"}:
+        red_sap_fill = PatternFill(start_color=NA_MISMATCH_SAP_FILL, end_color=NA_MISMATCH_SAP_FILL, fill_type="solid")
+
+        checked_types = ("Moderator", "Reval 1", "Reval 2") if reval_mode else ("Moderator",)
+        q_col_specs = [(col_idx_map[c], col_data[c]) for c in question_cols]
+        has_tot_score = "TotalObtainedScore" in col_idx_map
+        tot_data = col_data.get("TotalObtainedScore")
+        chg_data = col_data.get("Change %")
+
+        for group_positions in sap_groups:
+            # 4. Examiner-only students -> Tan fill across the whole row.
+            if all(ut_list[p] == "Examiner" for p in group_positions):
+                for row_idx in group_positions:
+                    r_num = row_idx + 2
+                    for col_idx in range(1, max_col + 1):
+                        cell = worksheet.cell(row=r_num, column=col_idx)
+                        if cell.fill is None or cell.fill.fill_type is None:
+                            cell.fill = tan_fill
                 continue
-            for row_idx in group.index:
-                for col_idx in range(1, worksheet.max_column + 1):
-                    cell = worksheet.cell(row=row_idx + 2, column=col_idx)
-                    if cell.fill is None or cell.fill.fill_type is None:
-                        cell.fill = tan_fill
 
-    # 5. SAP ID colour by score change.
-    if "SAP ID" in cols and "UserType" in cols and "TotalObtainedScore" in cols:
-        sap_col_idx = cols.index("SAP ID") + 1
-
-        if not reval_mode:
-            # Moderation Analysis (frozen legacy): Examiner -> Moderator applied to every row of student.
-            for _, group in download_df.groupby("SAP ID", dropna=False):
-                user_types = group["UserType"].astype(str).str.strip()
-                examiner_rows = group[user_types == "Examiner"]
-                moderator_rows = group[user_types == "Moderator"]
-                if examiner_rows.empty or moderator_rows.empty:
-                    continue
-
-                try:
-                    ex_score = float(examiner_rows.iloc[0]["TotalObtainedScore"])
-                    mod_score = float(moderator_rows.iloc[0]["TotalObtainedScore"])
-                except (ValueError, TypeError):
-                    continue
-
-                fill = _change_fill(mod_score - ex_score, moderator_rows.iloc[0].get("Change %", ""))
-                for row_idx in group.index:
-                    worksheet.cell(row=row_idx + 2, column=sap_col_idx).fill = fill
-        else:
-            # Revaluation Analysis (Option A - Row-specific SAP ID colour):
-            # Each reviewer row gets the colour for its own stage transition vs baseline.
-            # Examiner's SAP ID cell gets the colour of its immediate next stage (Moderator if present,
-            # otherwise Reval 1, otherwise Reval 2).
-            for _, group in download_df.groupby("SAP ID", dropna=False):
-                examiner_colored = False
-                for row_idx in group.index:
-                    u_type = str(download_df.loc[row_idx, "UserType"]).strip()
-                    if u_type not in ("Moderator", "Reval 1", "Reval 2"):
+            # 2 & 3. Reviewer vs Baseline "NA" and 0-after-marks handling.
+            red_sap_rows = set()
+            if q_col_specs:
+                for row_idx in group_positions:
+                    u_type = ut_list[row_idx]
+                    if u_type not in checked_types:
                         continue
 
-                    base_idx, base_row = _get_baseline_row(group, u_type, reval_mode=True)
-                    if base_row is None:
+                    base_idx = _resolve_baseline_pos(group_positions, ut_list, u_type, reval_mode=reval_mode)
+                    if base_idx is None:
                         continue
 
-                    try:
-                        base_score = float(base_row["TotalObtainedScore"])
-                        cur_score = float(download_df.loc[row_idx, "TotalObtainedScore"])
-                    except (ValueError, TypeError):
-                        continue
+                    excel_row_num = row_idx + 2
+                    na_hit = False
 
-                    fill = _change_fill(cur_score - base_score, download_df.loc[row_idx].get("Change %", ""))
-                    worksheet.cell(row=row_idx + 2, column=sap_col_idx).fill = fill
+                    for c_idx, q_vals in q_col_specs:
+                        base_val = str(q_vals[base_idx]).strip()
+                        rev_val = str(q_vals[row_idx]).strip()
+                        base_upper = base_val.upper()
+                        rev_upper = rev_val.upper()
 
-                    if not examiner_colored and str(base_row["UserType"]).strip() == "Examiner":
-                        worksheet.cell(row=base_idx + 2, column=sap_col_idx).fill = fill
-                        examiner_colored = True
+                        if base_val != "" and base_upper != "NA" and (
+                            rev_upper == "NA" or _is_zero_after_marks(base_val, rev_val)
+                        ):
+                            worksheet.cell(row=excel_row_num, column=c_idx).fill = yellow_fill
+                            na_hit = True
+                        elif base_upper == "NA" and rev_val != "" and rev_upper != "NA":
+                            worksheet.cell(row=excel_row_num, column=c_idx).font = bright_green_font
 
-    # 5b. Red SAP ID on baseline + reviewer rows where reviewer is "NA" or 0 after baseline marks.
-    if red_sap_rows and "SAP ID" in cols:
-        red_fill = PatternFill(start_color=NA_MISMATCH_SAP_FILL, end_color=NA_MISMATCH_SAP_FILL, fill_type="solid")
-        for row_idx in set(red_sap_rows):
-            worksheet.cell(row=row_idx + 2, column=cols.index("SAP ID") + 1).fill = red_fill
+                    if na_hit:
+                        red_sap_rows.add(base_idx)
+                        red_sap_rows.add(row_idx)
+
+            # 5. SAP ID colour by score change.
+            if has_tot_score:
+                if not reval_mode:
+                    ex_pos = next((p for p in group_positions if ut_list[p] == "Examiner"), None)
+                    mod_pos = next((p for p in group_positions if ut_list[p] == "Moderator"), None)
+                    if ex_pos is not None and mod_pos is not None:
+                        try:
+                            ex_score = float(tot_data[ex_pos])
+                            mod_score = float(tot_data[mod_pos])
+                            chg_val = chg_data[mod_pos] if chg_data is not None else ""
+                            fill = _change_fill(mod_score - ex_score, chg_val)
+                            for row_idx in group_positions:
+                                worksheet.cell(row=row_idx + 2, column=sap_col_idx).fill = fill
+                        except (ValueError, TypeError):
+                            pass
+                else:
+                    examiner_colored = False
+                    for row_idx in group_positions:
+                        u_type = ut_list[row_idx]
+                        if u_type not in ("Moderator", "Reval 1", "Reval 2"):
+                            continue
+
+                        base_idx = _resolve_baseline_pos(group_positions, ut_list, u_type, reval_mode=True)
+                        if base_idx is None:
+                            continue
+
+                        try:
+                            base_score = float(tot_data[base_idx])
+                            cur_score = float(tot_data[row_idx])
+                        except (ValueError, TypeError):
+                            continue
+
+                        chg_val = chg_data[row_idx] if chg_data is not None else ""
+                        fill = _change_fill(cur_score - base_score, chg_val)
+                        worksheet.cell(row=row_idx + 2, column=sap_col_idx).fill = fill
+
+                        if not examiner_colored and ut_list[base_idx] == "Examiner":
+                            worksheet.cell(row=base_idx + 2, column=sap_col_idx).fill = fill
+                            examiner_colored = True
+
+            # 5b. Red SAP ID overrides score-change fill on NA/0 mismatch row pairs.
+            for row_idx in red_sap_rows:
+                worksheet.cell(row=row_idx + 2, column=sap_col_idx).fill = red_sap_fill
 
     # 5c. Total Marks Obtained (= Semester Marks + Internal Marks) and Grade validation.
-    _apply_total_and_grade_validation(worksheet, download_df, cols)
+    _apply_total_and_grade_validation(worksheet, download_df, cols, col_idx_map=col_idx_map, col_data=col_data)
 
-    # 6. Thick vertical borders (top/bottom of each cell are preserved).
+    # 6. Thick vertical borders (top/bottom of each cell are preserved, cached Border objects).
     thick_side = Side(style="thick", color="000000")
+    border_cache = {}
+    max_row = worksheet.max_row
 
     def _thick_vertical(col_idx, left=False, right=False):
-        for r in range(1, worksheet.max_row + 1):
+        for r in range(1, max_row + 1):
             cell = worksheet.cell(row=r, column=col_idx)
             b = cell.border
-            cell.border = Border(
-                left=thick_side if left else b.left,
-                right=thick_side if right else b.right,
-                top=b.top,
-                bottom=b.bottom,
+            key = (
+                b.left.style if b.left else None,
+                b.right.style if b.right else None,
+                b.top.style if b.top else None,
+                b.bottom.style if b.bottom else None,
+                left,
+                right,
             )
+            new_b = border_cache.get(key)
+            if new_b is None:
+                new_b = Border(
+                    left=thick_side if left else b.left,
+                    right=thick_side if right else b.right,
+                    top=b.top,
+                    bottom=b.bottom,
+                )
+                border_cache[key] = new_b
+            cell.border = new_b
 
     # 6a. Between main question groups (Q1 | Q2 | Q3 | ... across all numbering styles).
-    groups = []
+    q_groups_spans = []
     prev_key = None
     for q_col in question_cols:
-        col_idx = cols.index(q_col) + 1
+        col_idx = col_idx_map[q_col]
         q_info = parse_question_column_info(q_col)
         key = q_info["main_q"] if q_info else q_col
-        if groups and key == prev_key and col_idx == groups[-1][1] + 1:
-            groups[-1][1] = col_idx
+        if q_groups_spans and key == prev_key and col_idx == q_groups_spans[-1][1] + 1:
+            q_groups_spans[-1][1] = col_idx
         else:
-            groups.append([col_idx, col_idx])
+            q_groups_spans.append([col_idx, col_idx])
         prev_key = key
-    for g_i, (first_idx, last_idx) in enumerate(groups):
+    for g_i, (first_idx, last_idx) in enumerate(q_groups_spans):
         if g_i > 0:
             _thick_vertical(first_idx, left=True)
-        if g_i < len(groups) - 1:
+        if g_i < len(q_groups_spans) - 1:
             _thick_vertical(last_idx, right=True)
 
     # 6b. Both sides of the Total Obtained Score column.
-    if "TotalObtainedScore" in cols:
-        _thick_vertical(cols.index("TotalObtainedScore") + 1, left=True, right=True)
-
-    # 7. Fixed row heights + vertical-middle alignment on every cell (header + data).
-    for row in worksheet.iter_rows(min_row=1, max_row=worksheet.max_row,
-                                    min_col=1, max_col=worksheet.max_column):
-        worksheet.row_dimensions[row[0].row].height = HEADER_ROW_HEIGHT if row[0].row == 1 else EXCEL_ROW_HEIGHT
-        for cell in row:
-            a = cell.alignment
-            cell.alignment = Alignment(
-                horizontal=a.horizontal, vertical="center", textRotation=a.textRotation,
-                wrap_text=a.wrap_text, shrink_to_fit=a.shrink_to_fit, indent=a.indent,
-            )
+    tot_col_idx = col_idx_map.get("TotalObtainedScore")
+    if tot_col_idx is not None:
+        _thick_vertical(tot_col_idx, left=True, right=True)
 
     # 5d. Indicate excluded (uncounted) sub-question values in {} preserving original string format
     #     with blue font, show (0.25)/(0.5) when rounded, and validate non-excluded sum == TotalObtainedScore.
     if question_cols:
         error_red_fill = PatternFill(start_color="FF0000", end_color="FF0000", fill_type="solid")
-        resolved_best_k = best_k_map if best_k_map is not None else infer_subquestion_best_k_map(download_df, question_cols)
-        tot_col_idx = cols.index("TotalObtainedScore") + 1 if "TotalObtainedScore" in cols else None
-        ex_extra_col_idx = cols.index("Excluded Extra Marks") + 1 if "Excluded Extra Marks" in cols else None
+        blue_bold_font = Font(bold=True, color="0000FF")
+        yellow_error_bold_font = Font(bold=True, color="FFFF00")
+        ex_extra_col_idx = col_idx_map.get("Excluded Extra Marks")
+        tot_data = col_data.get("TotalObtainedScore")
 
-        for row_idx, row in download_df.iterrows():
-            ex_val, ex_cols, counted_sum, is_half_round_up = compute_row_excluded_extra_marks(
-                row, download_df, question_cols, best_k_map=resolved_best_k
+        if precomputed_excluded is not None and len(precomputed_excluded) == len(download_df):
+            excluded_rows = precomputed_excluded
+        else:
+            resolved_best_k = (
+                best_k_map if best_k_map is not None else infer_subquestion_best_k_map(download_df, question_cols)
             )
+            excluded_rows = compute_all_rows_excluded_extra_marks(
+                download_df, question_cols, best_k_map=resolved_best_k
+            )
+
+        for row_idx, (ex_val, ex_cols, counted_sum, is_half_round_up) in enumerate(excluded_rows):
+            r_num = row_idx + 2
             for ex_col in ex_cols:
-                if ex_col in cols:
-                    c_idx = cols.index(ex_col) + 1
-                    cell = worksheet.cell(row=row_idx + 2, column=c_idx)
-                    raw_str = str(row.get(ex_col, "")).strip()
+                c_idx = col_idx_map.get(ex_col)
+                if c_idx is not None:
+                    cell = worksheet.cell(row=r_num, column=c_idx)
+                    raw_str = str(col_data[ex_col][row_idx]).strip()
                     if raw_str == "":
                         raw_str = str(cell.value or "").strip()
                     if raw_str and not (raw_str.startswith("{") and raw_str.endswith("}")):
                         cell.value = f"{{{raw_str}}}"
-                    f = cell.font
-                    cell.font = Font(
-                        name=f.name if f else None,
-                        size=f.size if f else None,
-                        bold=True,
-                        italic=f.italic if f else False,
-                        color="0000FF",
-                    )
+                    cell.font = blue_bold_font
 
             if ex_extra_col_idx is not None and ex_val != "":
-                worksheet.cell(row=row_idx + 2, column=ex_extra_col_idx).value = str(ex_val)
+                worksheet.cell(row=r_num, column=ex_extra_col_idx).value = str(ex_val)
 
             if tot_col_idx is not None and counted_sum is not None and not is_half_round_up:
-                tot_num = _parse_numeric_mark(row.get("TotalObtainedScore"))
+                tot_num = _parse_numeric_mark(tot_data[row_idx])
                 if tot_num is not None and abs(counted_sum - tot_num) > 1e-6:
-                    tot_cell = worksheet.cell(row=row_idx + 2, column=tot_col_idx)
+                    tot_cell = worksheet.cell(row=r_num, column=tot_col_idx)
                     tot_cell.fill = error_red_fill
-                    tf = tot_cell.font
-                    tot_cell.font = Font(
-                        name=tf.name if tf else None,
-                        size=tf.size if tf else None,
-                        bold=True,
-                        italic=tf.italic if tf else False,
-                        color="FFFF00",
-                    )
+                    tot_cell.font = yellow_error_bold_font
                     tot_cell.comment = Comment(
                         f"Total Obtained Score ({_fmt_num_clean(tot_num)}) != Non-Excluded Sub-Question Total ({_fmt_num_clean(counted_sum)}).",
                         "Questionwise Checker",
                     )
 
     # 5e. Bold gray text on predicted Semester Total Max Marks (!number!).
-    if "Semester Total Max Marks" in cols:
-        sem_max_col_idx = cols.index("Semester Total Max Marks") + 1
+    sem_max_col_idx = col_idx_map.get("Semester Total Max Marks")
+    if sem_max_col_idx is not None:
         gray_bold_font = Font(bold=True, color="7F7F7F")
-        for r_idx in range(2, worksheet.max_row + 1):
-            c = worksheet.cell(row=r_idx, column=sem_max_col_idx)
-            c_txt = str(c.value or "").strip()
+        sem_max_data = col_data["Semester Total Max Marks"]
+        for row_idx, val in enumerate(sem_max_data):
+            c_txt = str(val or "").strip()
             if c_txt.startswith("!") and c_txt.endswith("!"):
-                c.font = gray_bold_font
+                worksheet.cell(row=row_idx + 2, column=sem_max_col_idx).font = gray_bold_font
 
     # 8. Rename the header labels last (all column lookups above use the original names).
-    if "TotalObtainedScore" in cols:
-        worksheet.cell(row=1, column=cols.index("TotalObtainedScore") + 1).value = TOTAL_SCORE_LABEL
-    if "ExamAssingment_ID" in cols:
-        worksheet.cell(row=1, column=cols.index("ExamAssingment_ID") + 1).value = ASSIGNMENT_ID_LABEL
+    if tot_col_idx is not None:
+        worksheet.cell(row=1, column=tot_col_idx).value = TOTAL_SCORE_LABEL
+    assign_col_idx = col_idx_map.get("ExamAssingment_ID")
+    if assign_col_idx is not None:
+        worksheet.cell(row=1, column=assign_col_idx).value = ASSIGNMENT_ID_LABEL
 
 
-def _style_formatted_worksheet(worksheet, df, download_df, reval_mode=False, best_k_map=None):
+def _style_formatted_worksheet(
+    worksheet, df, download_df, reval_mode=False, best_k_map=None, precomputed_excluded=None
+):
     """
     Shared styling pipeline for both individual Formatted Excel files and
     each sheet of the Consolidated Multi-Sheet Excel workbook.
     """
     worksheet.views.sheetView[0].showGridLines = False
     worksheet.freeze_panes = "G2"          # Freeze header row + first 6 identifying columns (incl. ExamAssingment_ID).
-    worksheet.row_dimensions[1].height = 30
 
     row_fills_by_type = {
         "moderator": PatternFill(start_color=MODERATOR_ROW_FILL, end_color=MODERATOR_ROW_FILL, fill_type="solid"),
@@ -2104,6 +2430,10 @@ def _style_formatted_worksheet(worksheet, df, download_df, reval_mode=False, bes
     sem_marks_red_fill = PatternFill(start_color="FF0000", end_color="FF0000", fill_type="solid")
 
     cols = download_df.columns.tolist()
+    col_idx_map = {c: i + 1 for i, c in enumerate(cols)}
+    col_data = {c: download_df[c].tolist() for c in cols}
+    ut_list = [str(v).strip() for v in col_data["UserType"]] if "UserType" in col_data else None
+    sap_groups = _build_index_groups(col_data["SAP ID"]) if "SAP ID" in col_data else None
 
     fixed_10_cols = {
         "Semester Total Max Marks", "Semester Marks", "Internal Marks",
@@ -2115,43 +2445,55 @@ def _style_formatted_worksheet(worksheet, df, download_df, reval_mode=False, bes
     }
 
     center_col_indices = _center_column_indices(cols, align_center_col_names)
-    total_score_col_idx = cols.index("TotalObtainedScore") + 1 if "TotalObtainedScore" in cols else None
-    user_type_col_idx = cols.index("UserType") if "UserType" in cols else None
+    total_score_col_idx = col_idx_map.get("TotalObtainedScore")
+    user_type_col_idx = (col_idx_map["UserType"] - 1) if "UserType" in col_idx_map else None
 
-    # Basic styling + UserType row fills.
+    # Basic styling + UserType row fills + final row heights + vertical-middle alignment (single pass).
     _apply_grid_styling(
         worksheet, cols, center_col_indices, total_score_col_idx,
         download_df=download_df, user_type_col_idx=user_type_col_idx, row_fills_by_type=row_fills_by_type,
+        header_height=HEADER_ROW_HEIGHT, data_row_height=EXCEL_ROW_HEIGHT,
     )
 
     # Green/red change highlighting + thick per-student borders.
     _apply_change_highlighting_and_group_borders(
-        worksheet, download_df, cols, bright_green_font, red_font, reval_mode=reval_mode
+        worksheet, download_df, cols, bright_green_font, red_font, reval_mode=reval_mode,
+        col_idx_map=col_idx_map, col_data=col_data, sap_groups=sap_groups, ut_list=ut_list,
     )
 
     # Semester Marks vs TotalObtainedScore match/mismatch cell fill (unchanged across modes).
-    _apply_semester_marks_highlighting(worksheet, download_df, cols, sem_marks_green_fill, sem_marks_red_fill)
+    _apply_semester_marks_highlighting(
+        worksheet, download_df, cols, sem_marks_green_fill, sem_marks_red_fill,
+        col_idx_map=col_idx_map, col_data=col_data,
+    )
 
     # Header cell fills: GMR/Change % columns -> medium orange (60% lighter);
     # TotalObtainedScore -> 35% darker grey.
-    _apply_header_highlight_fills(worksheet, cols, fixed_10_cols, {"TotalObtainedScore"})
+    _apply_header_highlight_fills(worksheet, cols, fixed_10_cols, {"TotalObtainedScore"}, col_idx_map=col_idx_map)
 
     # Interactive pop-up Data Validation message (Moderation Analysis only; suppressed in Revaluation Analysis).
     if not reval_mode:
         _, _, _, is_eligible = compute_moderation_10pct_metrics(df)
         add_sheet_popup_validation(worksheet, is_eligible)
 
-    # Auto-size columns, except the GMR/Change % block which gets a fixed width of 10.
-    _autosize_or_fixed_width_columns(worksheet, fixed_width_cols=fixed_10_cols, fixed_width=10)
+    # Auto-size columns from DataFrame, except the GMR/Change % block which gets a fixed width of 10.
+    _autosize_or_fixed_width_columns(worksheet, fixed_width_cols=fixed_10_cols, fixed_width=10, df=download_df)
 
-    # Extra formatting (question widths, row height, vertical middle, NA/score-change highlights, excluded marks).
+    # Extra formatting (question widths, NA/score-change highlights, borders, excluded marks).
     _apply_enhanced_formatting(
-        worksheet, download_df, cols, bright_green_font, reval_mode=reval_mode, best_k_map=best_k_map
+        worksheet, download_df, cols, bright_green_font, reval_mode=reval_mode, best_k_map=best_k_map,
+        col_idx_map=col_idx_map, col_data=col_data, sap_groups=sap_groups, ut_list=ut_list,
+        precomputed_excluded=precomputed_excluded,
     )
 
 
 def to_excel_bytes(df):
-    """ORIGINAL Standard clean output without GMR columns (Moderation Analysis only)."""
+    """
+    Standard clean output for individual Cleaned File & College ZIP (Moderation Analysis only):
+      - No GMR columns or 'Excluded Extra Marks'
+      - Question columns fixed to width 10; all other columns auto-fitted without filter dropdowns
+      - Wrapped header row height (45 pt) so width-10 question labels stay readable
+    """
     download_df = process_data_for_download(df, include_all_usertypes=False)
     buffer = io.BytesIO()
 
@@ -2168,19 +2510,30 @@ def to_excel_bytes(df):
 
         worksheet.views.sheetView[0].showGridLines = False
         worksheet.freeze_panes = "A2"
-        worksheet.row_dimensions[1].height = 30
+        worksheet.auto_filter.ref = None  # Ensure AutoFilter is explicitly disabled.
 
         cols = download_df.columns.tolist()
+        question_cols = set(_get_pure_question_columns(cols))
         center_col_indices = _center_column_indices(cols, {"SrNo", "Subject code"})
         total_score_col_idx = cols.index("TotalObtainedScore") + 1 if "TotalObtainedScore" in cols else None
 
-        _apply_grid_styling(worksheet, cols, center_col_indices, total_score_col_idx)
-        _autosize_or_fixed_width_columns(worksheet)
+        _apply_grid_styling(
+            worksheet, cols, center_col_indices, total_score_col_idx,
+            header_height=HEADER_ROW_HEIGHT, data_row_height=EXCEL_ROW_HEIGHT,
+        )
+        _autosize_or_fixed_width_columns(
+            worksheet,
+            fixed_width_cols=question_cols,
+            fixed_width=QUESTION_COL_WIDTH,
+            df=download_df,
+            padding=2,
+            min_width=6,
+        )
 
     return buffer.getvalue()
 
 
-def to_excel_bytes_formatted(df, reval_mode=False, best_k_map=None):
+def to_excel_bytes_formatted(df, reval_mode=False, best_k_map=None, precomputed_excluded=None):
     """
     Formatted output Excel containing all kept UserTypes, GMR columns, Change %,
     Excluded Extra Marks, conditional formatting, borders, and validation comments.
@@ -2193,7 +2546,10 @@ def to_excel_bytes_formatted(df, reval_mode=False, best_k_map=None):
     with pd.ExcelWriter(buffer, engine="openpyxl") as writer:
         download_df.to_excel(writer, index=False, sheet_name=sheet_name)
         worksheet = writer.sheets[sheet_name]
-        _style_formatted_worksheet(worksheet, df, download_df, reval_mode=reval_mode, best_k_map=best_k_map)
+        _style_formatted_worksheet(
+            worksheet, df, download_df,
+            reval_mode=reval_mode, best_k_map=best_k_map, precomputed_excluded=precomputed_excluded,
+        )
 
     return buffer.getvalue()
 
@@ -2202,18 +2558,25 @@ def create_consolidated_multi_sheet_excel(dfs_list, reval_mode=False):
     """
     Clubs all processed dataframes into a single Excel workbook with separate
     formatted sheets named by SubjectName / Subject Code.
-    Each entry in `dfs_list` may be `(df, orig_name)` or `(df, orig_name, best_k_map)`.
+    Each entry in `dfs_list` may be:
+      - `(df, orig_name)`
+      - `(df, orig_name, best_k_map)`
+      - `(df, orig_name, best_k_map, precomputed_excluded)`
     """
     buffer = io.BytesIO()
     used_sheet_names = set()
 
     with pd.ExcelWriter(buffer, engine="openpyxl") as writer:
         for idx, item in enumerate(dfs_list, start=1):
-            if len(item) == 3:
+            if len(item) == 4:
+                df, _, best_k_map, precomputed_excluded = item
+            elif len(item) == 3:
                 df, _, best_k_map = item
+                precomputed_excluded = None
             else:
                 df, _ = item
                 best_k_map = None
+                precomputed_excluded = None
 
             download_df = process_data_for_download(df, include_all_usertypes=True)
 
@@ -2228,25 +2591,225 @@ def create_consolidated_multi_sheet_excel(dfs_list, reval_mode=False):
 
             download_df.to_excel(writer, index=False, sheet_name=sheet_name)
             worksheet = writer.sheets[sheet_name]
-            _style_formatted_worksheet(worksheet, df, download_df, reval_mode=reval_mode, best_k_map=best_k_map)
+            _style_formatted_worksheet(
+                worksheet, df, download_df,
+                reval_mode=reval_mode, best_k_map=best_k_map, precomputed_excluded=precomputed_excluded,
+            )
 
     return buffer.getvalue()
 
 
 def create_zip_file(excel_files):
-    """Creates a ZIP archive containing multiple Excel file bytes."""
+    """Creates a ZIP archive containing multiple Excel file bytes with unique entry names."""
     zip_buffer = io.BytesIO()
+    seen_names = {}
     with zipfile.ZipFile(zip_buffer, "w", zipfile.ZIP_DEFLATED) as zip_file:
         for filename, file_bytes in excel_files:
-            zip_file.writestr(filename, file_bytes)
+            key = filename.lower()
+            if key not in seen_names:
+                seen_names[key] = 1
+                unique_name = filename
+            else:
+                seen_names[key] += 1
+                stem, ext = os.path.splitext(filename)
+                unique_name = f"{stem}_{seen_names[key]}{ext}"
+            zip_file.writestr(unique_name, file_bytes)
     return zip_buffer.getvalue()
+
+
+# ==================================================
+# CACHED PROCESSING LAYER (STREAMLIT PERFORMANCE)
+# ==================================================
+@_st_cache_data(max_entries=10, ttl=1800, show_spinner=False)
+def _load_gmr_cached(gmr_bytes):
+    """Caches VGMR decryption & parsing across Streamlit reruns."""
+    if not gmr_bytes:
+        return None
+    df, _ = decrypt_and_load(gmr_bytes)
+    return df
+
+
+@_st_cache_data(max_entries=60, ttl=1800, show_spinner=False)
+def _process_single_file_cached(file_bytes, file_name, gmr_bytes, is_reval_mode, today_str):
+    """
+    End-to-end cached processing for one uploaded Questionwise Excel file.
+    Avoids re-decrypting, re-computing best_k / excluded marks, and rebuilding Excel
+    outputs on every button click or expander toggle.
+    """
+    try:
+        df, used_password = decrypt_and_load(file_bytes)
+        if df is None:
+            return {"status": "error", "message": f"`{file_name}`: Unable to open. Password not recognised."}
+
+        df = clean_and_sort(df)
+        if df.empty:
+            return {"status": "warning", "message": f"`{file_name}`: No valid student rows found."}
+
+        if "PRNNumber" not in df.columns or "UserType" not in df.columns:
+            return {"status": "error", "message": f"`{file_name}`: Missing required 'PRNNumber' or 'UserType' columns."}
+
+        gmr_df = _load_gmr_cached(gmr_bytes) if gmr_bytes else None
+
+        # Infer best_k_map on the FULL paper BEFORE any Revaluation student filtering
+        # so sub-question counting and predicted Semester Total Max Marks stay 100% accurate.
+        pure_question_columns = _get_pure_question_columns(df)
+        full_best_k_map = infer_subquestion_best_k_map(df, pure_question_columns)
+
+        # Apply GMR lookup, predicted Semester Total Max Marks, Change %, reorder, and Excluded Extra Marks ONCE.
+        df = apply_gmr_lookup(df, gmr_df)
+        df = apply_predicted_semester_total_max_marks(df, pure_question_columns, best_k_map=full_best_k_map)
+        df = calculate_moderator_change_pct(df, reval_mode=is_reval_mode)
+        df = reorder_gmr_columns(df)
+        df, full_excluded_details = add_excluded_extra_marks_column(
+            df, pure_question_columns, best_k_map=full_best_k_map, return_details=True
+        )
+
+        total_students_all = df["PRNNumber"].nunique()
+
+        if is_reval_mode:
+            reval_mask = df["UserType"].astype(str).str.strip().str.lower().isin(["reval 1", "reval 2"])
+            reval_prns = set(df.loc[reval_mask, "PRNNumber"].unique())
+            if not reval_prns:
+                return {
+                    "status": "info",
+                    "message": (
+                        f"**{build_paper_info(df)}** (`{file_name}`): No students with Reval 1 or Reval 2 rows found "
+                        f"(out of {total_students_all} total students). Skipped."
+                    ),
+                }
+            keep_mask = df["PRNNumber"].isin(reval_prns)
+            active_df = df[keep_mask].reset_index(drop=True)
+            active_excluded = [d for d, keep in zip(full_excluded_details, keep_mask.tolist()) if keep]
+        else:
+            active_df = df
+            active_excluded = full_excluded_details
+
+        # --- Summary statistics ---
+        total_students = active_df["PRNNumber"].nunique()
+        moderation_count = count_reviewers(active_df, "Moderator")
+        reval1_count = count_reviewers(active_df, "Reval 1")
+        reval2_count = count_reviewers(active_df, "Reval 2")
+
+        moderator_positive, moderator_negative, moderator_no_change = score_change_summary(
+            active_df, "Moderator", reval_mode=is_reval_mode
+        )
+        reval1_positive, reval1_negative, reval1_no_change = score_change_summary(
+            active_df, "Reval 1", reval_mode=is_reval_mode
+        )
+        reval2_positive, reval2_negative, reval2_no_change = score_change_summary(
+            active_df, "Reval 2", reval_mode=is_reval_mode
+        )
+
+        subject_name = str(active_df.iloc[0].get("SubjectName", "")).strip() or file_name
+        semester_raw = str(active_df.iloc[0].get("Semester", "")).strip()
+        semester_short = _RE_SEMESTER_WORD.sub("Sem", semester_raw).strip()
+        paper_info = build_paper_info(active_df)
+
+        result_entry = {
+            "orig_name": file_name,
+            "used_password": used_password,
+            "paper_info": paper_info,
+            "subject_name": subject_name,
+            "semester_short": semester_short,
+            "total_students_all": total_students_all,
+            "total_students": total_students,
+            "moderation_count": moderation_count,
+            "reval1_count": reval1_count,
+            "reval2_count": reval2_count,
+            "moderator_positive": moderator_positive,
+            "moderator_negative": moderator_negative,
+            "moderator_no_change": moderator_no_change,
+            "reval1_positive": reval1_positive,
+            "reval1_negative": reval1_negative,
+            "reval1_no_change": reval1_no_change,
+            "reval2_positive": reval2_positive,
+            "reval2_negative": reval2_negative,
+            "reval2_no_change": reval2_no_change,
+            "mod_cnt": 0,
+            "cnt_gt_10": 0,
+            "ratio_gt_10": 0.0,
+            "is_eligible": False,
+            "out_filename": None,
+            "out_bytes_clean": None,
+            "out_filename_fmt": None,
+            "out_bytes_fmt": None,
+        }
+
+        if not is_reval_mode:
+            mod_cnt, cnt_gt_10, ratio_gt_10, is_eligible = compute_moderation_10pct_metrics(active_df)
+            # Cleaned File & College ZIP: NO date in filename, NO 'Excluded Extra Marks', Q-cols width 10, no filter.
+            out_bytes_clean = to_excel_bytes(active_df)
+            out_filename = generate_output_filename(active_df, include_date=False)
+
+            # Formatted File: KEEP date in filename and full formatting (reusing precomputed excluded marks).
+            out_bytes_fmt = to_excel_bytes_formatted(
+                active_df, reval_mode=False, best_k_map=full_best_k_map, precomputed_excluded=active_excluded
+            )
+            out_filename_fmt = generate_output_filename(active_df, prefix="Formatted_", include_date=True)
+
+            result_entry.update({
+                "mod_cnt": mod_cnt,
+                "cnt_gt_10": cnt_gt_10,
+                "ratio_gt_10": ratio_gt_10,
+                "is_eligible": is_eligible,
+                "out_filename": out_filename,
+                "out_bytes_clean": out_bytes_clean,
+                "out_filename_fmt": out_filename_fmt,
+                "out_bytes_fmt": out_bytes_fmt,
+            })
+        else:
+            # Revaluation Formatted File: KEEP date in filename.
+            out_bytes_fmt = to_excel_bytes_formatted(
+                active_df, reval_mode=True, best_k_map=full_best_k_map, precomputed_excluded=active_excluded
+            )
+            out_filename_fmt = generate_output_filename(active_df, prefix="Reval_Formatted_", include_date=True)
+
+            result_entry.update({
+                "out_filename_fmt": out_filename_fmt,
+                "out_bytes_fmt": out_bytes_fmt,
+            })
+
+        return {
+            "status": "ok",
+            "result_entry": result_entry,
+            "active_df": active_df,
+            "best_k_map": full_best_k_map,
+            "excluded_details": active_excluded,
+        }
+
+    except Exception as error:
+        return {"status": "error", "message": f"Error processing file `{file_name}`: {error}"}
+
+
+@_st_cache_data(max_entries=20, ttl=1800, show_spinner=False)
+def _build_zip_cached(excel_files_tuple):
+    """Caches ZIP archive assembly across Streamlit reruns."""
+    return create_zip_file(excel_files_tuple)
+
+
+@_st_cache_data(max_entries=20, ttl=1800, show_spinner=False)
+def _build_consolidated_cached(file_payloads_tuple, gmr_bytes, is_reval_mode, today_str):
+    """Caches Consolidated Multi-Sheet Excel workbook generation across Streamlit reruns."""
+    dfs_for_multi_sheet = []
+    for f_bytes, f_name in file_payloads_tuple:
+        cached = _process_single_file_cached(f_bytes, f_name, gmr_bytes, is_reval_mode, today_str)
+        if cached.get("status") == "ok":
+            dfs_for_multi_sheet.append((
+                cached["active_df"],
+                f_name,
+                cached["best_k_map"],
+                cached["excluded_details"],
+            ))
+    if not dfs_for_multi_sheet:
+        return b""
+    return create_consolidated_multi_sheet_excel(dfs_for_multi_sheet, reval_mode=is_reval_mode)
 
 
 # ==================================================
 # MAIN ENTRY POINT
 # ==================================================
 def show():
-    """Render the Questionwise Checker page in Streamlit."""
+    """Render the Questionwise Checker page in Streamlit (compact Option A layout)."""
     st.title("📝 Questionwise Checker")
     st.caption("Upload password-protected or unprotected Excel files.")
 
@@ -2283,268 +2846,321 @@ def show():
         render_help_section()
         return
 
-    # Load GMR File if present (optional - tool still works without it).
-    gmr_df = None
-    if gmr_file is not None:
-        with st.spinner("Loading VGMR Excel..."):
-            gmr_df = load_gmr_file(gmr_file)
-            if gmr_df is not None:
-                st.caption("✅ VGMR File uploaded and loaded successfully.")
+    # Load GMR File if present (cached on bytes so reruns are instant).
+    gmr_bytes = gmr_file.getvalue() if gmr_file is not None else None
+    if gmr_bytes is not None:
+        gmr_df = _load_gmr_cached(gmr_bytes)
+        if gmr_df is not None:
+            st.caption("✅ VGMR File uploaded and loaded successfully.")
+        else:
+            st.warning("⚠️ Could not load VGMR Excel file.")
+
+    # --------------------------------------------------
+    # PASS 1: Process all uploaded files upfront (cached per file) so
+    # Bulk Downloads and the Overview Table render immediately at the top.
+    # --------------------------------------------------
+    processed_results = []
+    file_notices = []
+    processed_outputs_clean = []
+    valid_file_payloads = []
+
+    today_str = datetime.now().strftime("%d-%m-%y")
+    total_files = len(uploaded_files)
+
+    with st.status(f"Processing {total_files} file(s)...", expanded=False) as status:
+        for idx, uploaded_file in enumerate(uploaded_files, start=1):
+            st.write(f"({idx}/{total_files}) Processing `{uploaded_file.name}`...")
+            f_bytes = uploaded_file.getvalue()
+
+            outcome = _process_single_file_cached(
+                f_bytes, uploaded_file.name, gmr_bytes, is_reval_mode, today_str
+            )
+
+            if outcome["status"] != "ok":
+                file_notices.append((outcome["status"], f"File {idx}: {outcome['message']}"))
+                continue
+
+            entry = dict(outcome["result_entry"])
+            entry["idx"] = idx
+            processed_results.append(entry)
+            valid_file_payloads.append((f_bytes, uploaded_file.name))
+
+            if not is_reval_mode and entry["out_bytes_clean"] is not None:
+                processed_outputs_clean.append((entry["out_filename"], entry["out_bytes_clean"]))
+
+        status.update(
+            label=f"✅ Processed {len(processed_results)} of {total_files} file(s)",
+            state="complete",
+            expanded=False,
+        )
+
+    # --------------------------------------------------
+    # PASS 2: Top-Down Compact UI (Bulk Actions -> Overview -> Smart Expanders)
+    # --------------------------------------------------
+    for level, msg in file_notices:
+        if level == "error":
+            st.error(msg)
+        elif level == "warning":
+            st.warning(msg)
+        else:
+            st.info(msg)
+
+    if processed_results:
+        # --- Sticky Top Summary & Bulk Download Bar ---
+        with st.container(border=True):
+            if not is_reval_mode:
+                alerts_count = sum(1 for r in processed_results if r["is_eligible"])
+                m1, m2, m3, m4 = st.columns(4)
+                m1.metric("Files Processed", len(processed_results))
+                m2.metric("Total Students", sum(r["total_students"] for r in processed_results))
+                m3.metric("Moderated Scripts", sum(r["moderation_count"] for r in processed_results))
+                m4.metric("100% Mod Alerts", alerts_count)
+
+                if processed_outputs_clean:
+                    zip_filename = f"Questionwise_Processed_{datetime.now().strftime('%d-%m-%y_%H%M%S')}.zip"
+                    zip_bytes = _build_zip_cached(tuple(processed_outputs_clean))
+
+                    if len(valid_file_payloads) > 1:
+                        bulk_col1, bulk_col2 = st.columns(2)
+                        with bulk_col1:
+                            st.download_button(
+                                label="📦 Download Question wise Excels for College (ZIP)",
+                                data=zip_bytes,
+                                file_name=zip_filename,
+                                mime="application/zip",
+                                key="dl_zip_all",
+                                use_container_width=True,
+                                type="primary",
+                            )
+                        with bulk_col2:
+                            multi_sheet_bytes = _build_consolidated_cached(
+                                tuple(valid_file_payloads), gmr_bytes, False, today_str
+                            )
+                            multi_sheet_filename = f"Consolidated_Questionwise_{datetime.now().strftime('%d-%m-%y_%H%M%S')}.xlsx"
+                            st.download_button(
+                                label="📊 Download Consolidated Multi-Sheet Excel",
+                                data=multi_sheet_bytes,
+                                file_name=multi_sheet_filename,
+                                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                                key="dl_multi_sheet_all",
+                                use_container_width=True,
+                                type="primary",
+                            )
+                    else:
+                        st.download_button(
+                            label="📦 Download Question wise Excels for College (ZIP)",
+                            data=zip_bytes,
+                            file_name=zip_filename,
+                            mime="application/zip",
+                            key="dl_zip_all",
+                            use_container_width=True,
+                            type="primary",
+                        )
             else:
-                st.warning("⚠️ Could not load VGMR Excel file.")
+                m1, m2, m3, m4 = st.columns(4)
+                m1.metric("Files with Reval", len(processed_results))
+                m2.metric("Reval Students", sum(r["total_students"] for r in processed_results))
+                m3.metric("Reval 1 Scripts", sum(r["reval1_count"] for r in processed_results))
+                m4.metric("Reval 2 Scripts", sum(r["reval2_count"] for r in processed_results))
 
-    processed_outputs_clean = []   # (filename, bytes) pairs for the bulk ZIP download (Moderation mode only).
-    dfs_for_multi_sheet = []       # (DataFrame, original filename, best_k_map) tuples for the consolidated workbook.
-
-    for idx, uploaded_file in enumerate(uploaded_files, start=1):
-        st.markdown("---")
-        st.subheader(f"📁 File {idx}: {uploaded_file.name}")
-
-        try:
-            with st.spinner(f"Decrypting and processing {uploaded_file.name}..."):
-                df, used_password = decrypt_and_load(uploaded_file)
-
-            if df is None:
-                st.error(f"Unable to open {uploaded_file.name}. Password not recognised.")
-                continue
-
-            st.caption(f"Opened successfully using: {used_password}")
-
-            # Clean and Sort on the full file first.
-            df = clean_and_sort(df)
-
-            if df.empty:
-                st.warning(f"No valid student rows found in {uploaded_file.name}.")
-                continue
-
-            if "PRNNumber" not in df.columns or "UserType" not in df.columns:
-                st.error(f"Missing required 'PRNNumber' or 'UserType' columns in {uploaded_file.name}.")
-                continue
-
-            # Infer best_k_map on the FULL paper BEFORE any Revaluation student filtering
-            # so sub-question counting and predicted Semester Total Max Marks stay 100% accurate.
-            pure_question_columns = _get_pure_question_columns(df)
-            full_best_k_map = infer_subquestion_best_k_map(df, pure_question_columns)
-
-            # Apply GMR Lookup Match, Predicted Semester Total Max Marks (using full paper best_k),
-            # Change % Calculation, column reordering, and Excluded Extra Marks.
-            df = apply_gmr_lookup(df, gmr_df)
-            df = apply_predicted_semester_total_max_marks(df, pure_question_columns, best_k_map=full_best_k_map)
-            df = calculate_moderator_change_pct(df, reval_mode=is_reval_mode)
-            df = reorder_gmr_columns(df)
-            df = add_excluded_extra_marks_column(df, pure_question_columns, best_k_map=full_best_k_map)
-
-            total_students_all = df["PRNNumber"].nunique()
-
-            if is_reval_mode:
-                active_df = filter_reval_students(df)
-                if active_df.empty:
-                    st.subheader(build_paper_info(df))
-                    st.info(
-                        f"No students with Reval 1 or Reval 2 rows found in {uploaded_file.name} "
-                        f"(out of {total_students_all} total students). Skipping formatted export."
+                if len(valid_file_payloads) > 1:
+                    multi_sheet_bytes = _build_consolidated_cached(
+                        tuple(valid_file_payloads), gmr_bytes, True, today_str
                     )
-                    continue
-            else:
-                active_df = df
+                    multi_sheet_filename = f"Consolidated_Revaluation_Questionwise_{datetime.now().strftime('%d-%m-%y_%H%M%S')}.xlsx"
+                    st.download_button(
+                        label="📊 Download Consolidated Multi-Sheet Excel (Revaluation)",
+                        data=multi_sheet_bytes,
+                        file_name=multi_sheet_filename,
+                        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                        key="dl_multi_sheet_reval_all",
+                        use_container_width=True,
+                        type="primary",
+                    )
 
-            dfs_for_multi_sheet.append((active_df, uploaded_file.name, full_best_k_map))
+        # --- Compact Multi-Paper Overview Table ---
+        st.markdown("##### 📋 Papers Overview")
+        if not is_reval_mode:
+            overview_rows = [
+                {
+                    "#": r["idx"],
+                    "Subject": r["subject_name"],
+                    "Sem": r["semester_short"],
+                    "Students": r["total_students"],
+                    "Mod": r["moderation_count"],
+                    "R1": r["reval1_count"],
+                    "R2": r["reval2_count"],
+                    "Mod (+ / - / =)": f"+{r['moderator_positive']} / -{r['moderator_negative']} / ={r['moderator_no_change']}",
+                    ">10% Change": f"{r['cnt_gt_10']}/{r['mod_cnt']} ({r['ratio_gt_10'] * 100:.1f}%)",
+                    "100% Mod?": "⚠️ Yes" if r["is_eligible"] else "No",
+                }
+                for r in processed_results
+            ]
+        else:
+            overview_rows = [
+                {
+                    "#": r["idx"],
+                    "Subject": r["subject_name"],
+                    "Sem": r["semester_short"],
+                    "Reval / Total": f"{r['total_students']} / {r['total_students_all']}",
+                    "Mod": r["moderation_count"],
+                    "R1": r["reval1_count"],
+                    "R2": r["reval2_count"],
+                    "R1 (+ / - / =)": f"+{r['reval1_positive']} / -{r['reval1_negative']} / ={r['reval1_no_change']}",
+                    "R2 (+ / - / =)": f"+{r['reval2_positive']} / -{r['reval2_negative']} / ={r['reval2_no_change']}",
+                }
+                for r in processed_results
+            ]
 
-            # --- Summary statistics ---
-            total_students = active_df["PRNNumber"].nunique()
-            moderation_count = count_reviewers(active_df, "Moderator")
-            reval1_count = count_reviewers(active_df, "Reval 1")
-            reval2_count = count_reviewers(active_df, "Reval 2")
+        overview_df = pd.DataFrame(overview_rows)
+        st.dataframe(overview_df, hide_index=True, use_container_width=True)
 
-            moderator_positive, moderator_negative, moderator_no_change = score_change_summary(
-                active_df, "Moderator", reval_mode=is_reval_mode
-            )
-            reval1_positive, reval1_negative, reval1_no_change = score_change_summary(
-                active_df, "Reval 1", reval_mode=is_reval_mode
-            )
-            reval2_positive, reval2_negative, reval2_no_change = score_change_summary(
-                active_df, "Reval 2", reval_mode=is_reval_mode
-            )
+        # --- Per-File Details & Individual Downloads (Smart Expanders) ---
+        st.markdown("##### 📂 Individual Paper Details & Downloads")
+        auto_expand_all = len(processed_results) <= 2
 
-            st.subheader(build_paper_info(active_df))
+        for r in processed_results:
+            should_expand = auto_expand_all or (not is_reval_mode and r["is_eligible"])
 
             if not is_reval_mode:
-                mod_cnt, cnt_gt_10, ratio_gt_10, is_eligible = compute_moderation_10pct_metrics(active_df)
-
-                # --- 5 Summary Cards Grid (Moderation Analysis) ---
-                col1, col2, col3, col4, col5 = st.columns(5)
-
-                with col1:
-                    st.info(
-                        f"Total Students: {total_students}\n\n"
-                        f"Moderation Count: {moderation_count}\n\n"
-                        f"Reval 1 Count: {reval1_count}\n\n"
-                        f"Reval 2 Count: {reval2_count}"
-                    )
-
-                with col2:
-                    st.success(
-                        f"Positive Change in Marks:\n\n"
-                        f"Moderation: {moderator_positive}\n\n"
-                        f"Reval 1: {reval1_positive}\n\n"
-                        f"Reval 2: {reval2_positive}"
-                    )
-
-                with col3:
-                    st.error(
-                        f"Negative Change in Marks:\n\n"
-                        f"Moderation: {moderator_negative}\n\n"
-                        f"Reval 1: {reval1_negative}\n\n"
-                        f"Reval 2: {reval2_negative}"
-                    )
-
-                with col4:
-                    st.warning(
-                        f"No Change in Marks:\n\n"
-                        f"Moderation: {moderator_no_change}\n\n"
-                        f"Reval 1: {reval1_no_change}\n\n"
-                        f"Reval 2: {reval2_no_change}"
-                    )
-
-                with col5:
-                    pct_str = f"{ratio_gt_10 * 100:.1f}%"
-                    color_style = "color:#FF4500;" if is_eligible else "color:#9ACD32;"
-
-                    st.markdown(
-                        f"""
-                        <div style="background-color:#586987;padding:12px;border-radius:8px;color:white;border:1px solid #334155;">
-                            <span style="font-size:15px;font-weight:600;"> Require 100% Moderation?</span><br/>
-                            <span style="font-size:15px;"> Change % > 10%: <b>{cnt_gt_10} / {mod_cnt}</b></span><br/>
-                            <span style="font-size:60px;font-weight:bold;{color_style}">{pct_str}</span>
-                        </div>
-                        """,
-                        unsafe_allow_html=True
-                    )
-
-                if is_eligible:
-                    st.error("Above 10% change in marks is observed in more than 50% of the moderated answer books. This module is eligible for 100% Moderation.")
-
-                # --- Generate individual Excel Outputs (Moderation Analysis: Cleaned + Formatted) ---
-                out_bytes_clean = to_excel_bytes(active_df)
-                out_bytes_fmt = to_excel_bytes_formatted(active_df, reval_mode=False, best_k_map=full_best_k_map)
-                out_filename = generate_output_filename(active_df, idx)
-                out_filename_fmt = generate_output_filename(active_df, idx, prefix="Formatted_")
-
-                processed_outputs_clean.append((out_filename, out_bytes_clean))
-
-                dl_col1, dl_col2 = st.columns(2)
-                with dl_col1:
-                    st.download_button(
-                        label=f"📥 Download Cleaned File: {out_filename}",
-                        data=out_bytes_clean,
-                        file_name=out_filename,
-                        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                        key=f"dl_single_clean_{idx}"
-                    )
-                with dl_col2:
-                    st.download_button(
-                        label=f"🎨 Download Formatted File: {out_filename_fmt}",
-                        data=out_bytes_fmt,
-                        file_name=out_filename_fmt,
-                        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                        key=f"dl_single_fmt_{idx}"
-                    )
+                alert_prefix = "⚠️ 100% MOD | " if r["is_eligible"] else ""
+                exp_label = (
+                    f"{alert_prefix}📁 {r['idx']}. {r['paper_info']}  —  "
+                    f"Students: {r['total_students']} | Mod: {r['moderation_count']} | "
+                    f">10%: {r['ratio_gt_10'] * 100:.1f}%"
+                )
             else:
-                # --- 4 Summary Cards Grid (Revaluation Analysis - 100% Moderation Alert Suppressed) ---
-                col1, col2, col3, col4 = st.columns(4)
-
-                with col1:
-                    st.info(
-                        f"Reval Students: {total_students} (of {total_students_all})\n\n"
-                        f"With Moderation: {moderation_count}\n\n"
-                        f"Reval 1 Count: {reval1_count}\n\n"
-                        f"Reval 2 Count: {reval2_count}"
-                    )
-
-                with col2:
-                    st.success(
-                        f"Positive Change in Marks:\n\n"
-                        f"Moderation (vs Exam.): {moderator_positive}\n\n"
-                        f"Reval 1 (vs Base): {reval1_positive}\n\n"
-                        f"Reval 2 (vs Reval 1): {reval2_positive}"
-                    )
-
-                with col3:
-                    st.error(
-                        f"Negative Change in Marks:\n\n"
-                        f"Moderation (vs Exam.): {moderator_negative}\n\n"
-                        f"Reval 1 (vs Base): {reval1_negative}\n\n"
-                        f"Reval 2 (vs Reval 1): {reval2_negative}"
-                    )
-
-                with col4:
-                    st.warning(
-                        f"No Change in Marks:\n\n"
-                        f"Moderation (vs Exam.): {moderator_no_change}\n\n"
-                        f"Reval 1 (vs Base): {reval1_no_change}\n\n"
-                        f"Reval 2 (vs Reval 1): {reval2_no_change}"
-                    )
-
-                # --- Generate individual Formatted Excel Output ONLY (Revaluation Analysis) ---
-                out_bytes_fmt = to_excel_bytes_formatted(active_df, reval_mode=True, best_k_map=full_best_k_map)
-                out_filename_fmt = generate_output_filename(active_df, idx, prefix="Reval_Formatted_")
-
-                st.download_button(
-                    label=f"🎨 Download Formatted File: {out_filename_fmt}",
-                    data=out_bytes_fmt,
-                    file_name=out_filename_fmt,
-                    mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                    key=f"dl_single_reval_fmt_{idx}"
+                exp_label = (
+                    f"📁 {r['idx']}. {r['paper_info']}  —  "
+                    f"Reval: {r['total_students']}/{r['total_students_all']} | "
+                    f"R1: {r['reval1_count']} | R2: {r['reval2_count']}"
                 )
 
-        except Exception as error:
-            st.error(f"Error processing file {uploaded_file.name}: {error}")
+            with st.expander(exp_label, expanded=should_expand):
+                st.caption(f"Source file: `{r['orig_name']}`  •  Opened using: `{r['used_password']}`")
 
-    # --- Bulk Download Options ---
-    if not is_reval_mode and processed_outputs_clean:
-        st.markdown("---")
-        st.header("📦 Bulk Download Options")
+                if not is_reval_mode:
+                    # Individual Download Buttons placed right at the top of the expander.
+                    dl_col1, dl_col2 = st.columns(2)
+                    with dl_col1:
+                        st.download_button(
+                            label=f"📥 Download Cleaned File: {r['out_filename']}",
+                            data=r["out_bytes_clean"],
+                            file_name=r["out_filename"],
+                            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                            key=f"dl_single_clean_{r['idx']}",
+                            use_container_width=True,
+                        )
+                    with dl_col2:
+                        st.download_button(
+                            label=f"🎨 Download Formatted File: {r['out_filename_fmt']}",
+                            data=r["out_bytes_fmt"],
+                            file_name=r["out_filename_fmt"],
+                            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                            key=f"dl_single_fmt_{r['idx']}",
+                            use_container_width=True,
+                        )
 
-        bulk_col1, bulk_col2 = st.columns(2)
+                    if r["is_eligible"]:
+                        st.error(
+                            "Above 10% change in marks is observed in more than 50% of the moderated answer books. "
+                            "This module is eligible for 100% Moderation."
+                        )
 
-        with bulk_col1:
-            zip_filename = f"Questionwise_Processed_{datetime.now().strftime('%d-%m-%y_%H%M%S')}.zip"
-            zip_bytes = create_zip_file(processed_outputs_clean)
+                    # --- 5 Summary Cards Grid (Moderation Analysis) ---
+                    col1, col2, col3, col4, col5 = st.columns(5)
 
-            st.download_button(
-                label="📦 Download Question wise Excels for College (ZIP)",
-                data=zip_bytes,
-                file_name=zip_filename,
-                mime="application/zip",
-                key="dl_zip_all"
-            )
+                    with col1:
+                        st.info(
+                            f"Total Students: {r['total_students']}\n\n"
+                            f"Moderation Count: {r['moderation_count']}\n\n"
+                            f"Reval 1 Count: {r['reval1_count']}\n\n"
+                            f"Reval 2 Count: {r['reval2_count']}"
+                        )
 
-        with bulk_col2:
-            if len(dfs_for_multi_sheet) > 1:
-                multi_sheet_bytes = create_consolidated_multi_sheet_excel(dfs_for_multi_sheet, reval_mode=False)
-                multi_sheet_filename = f"Consolidated_Questionwise_{datetime.now().strftime('%d-%m-%y_%H%M%S')}.xlsx"
+                    with col2:
+                        st.success(
+                            f"Positive Change in Marks:\n\n"
+                            f"Moderation: {r['moderator_positive']}\n\n"
+                            f"Reval 1: {r['reval1_positive']}\n\n"
+                            f"Reval 2: {r['reval2_positive']}"
+                        )
 
-                st.download_button(
-                    label="📊 Download Consolidated Multi-Sheet Excel",
-                    data=multi_sheet_bytes,
-                    file_name=multi_sheet_filename,
-                    mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                    key="dl_multi_sheet_all"
-                )
-    elif is_reval_mode and len(dfs_for_multi_sheet) > 1:
-        st.markdown("---")
-        st.header("📦 Bulk Download Options")
+                    with col3:
+                        st.error(
+                            f"Negative Change in Marks:\n\n"
+                            f"Moderation: {r['moderator_negative']}\n\n"
+                            f"Reval 1: {r['reval1_negative']}\n\n"
+                            f"Reval 2: {r['reval2_negative']}"
+                        )
 
-        multi_sheet_bytes = create_consolidated_multi_sheet_excel(dfs_for_multi_sheet, reval_mode=True)
-        multi_sheet_filename = f"Consolidated_Revaluation_Questionwise_{datetime.now().strftime('%d-%m-%y_%H%M%S')}.xlsx"
+                    with col4:
+                        st.warning(
+                            f"No Change in Marks:\n\n"
+                            f"Moderation: {r['moderator_no_change']}\n\n"
+                            f"Reval 1: {r['reval1_no_change']}\n\n"
+                            f"Reval 2: {r['reval2_no_change']}"
+                        )
 
-        st.download_button(
-            label="📊 Download Consolidated Multi-Sheet Excel (Revaluation)",
-            data=multi_sheet_bytes,
-            file_name=multi_sheet_filename,
-            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-            key="dl_multi_sheet_reval_all"
-        )
+                    with col5:
+                        pct_str = f"{r['ratio_gt_10'] * 100:.1f}%"
+                        color_style = "color:#FF4500;" if r["is_eligible"] else "color:#9ACD32;"
+
+                        st.markdown(
+                            f"""
+                            <div style="background-color:#586987;padding:12px;border-radius:8px;color:white;border:1px solid #334155;">
+                                <span style="font-size:14px;font-weight:600;">Require 100% Moderation?</span><br/>
+                                <span style="font-size:14px;">Change % > 10%: <b>{r['cnt_gt_10']} / {r['mod_cnt']}</b></span><br/>
+                                <span style="font-size:48px;font-weight:bold;{color_style}">{pct_str}</span>
+                            </div>
+                            """,
+                            unsafe_allow_html=True
+                        )
+                else:
+                    # Individual Download Button placed right at the top of the expander.
+                    st.download_button(
+                        label=f"🎨 Download Formatted File: {r['out_filename_fmt']}",
+                        data=r["out_bytes_fmt"],
+                        file_name=r["out_filename_fmt"],
+                        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                        key=f"dl_single_reval_fmt_{r['idx']}",
+                        use_container_width=True,
+                    )
+
+                    # --- 4 Summary Cards Grid (Revaluation Analysis - 100% Moderation Alert Suppressed) ---
+                    col1, col2, col3, col4 = st.columns(4)
+
+                    with col1:
+                        st.info(
+                            f"Reval Students: {r['total_students']} (of {r['total_students_all']})\n\n"
+                            f"With Moderation: {r['moderation_count']}\n\n"
+                            f"Reval 1 Count: {r['reval1_count']}\n\n"
+                            f"Reval 2 Count: {r['reval2_count']}"
+                        )
+
+                    with col2:
+                        st.success(
+                            f"Positive Change in Marks:\n\n"
+                            f"Moderation (vs Exam.): {r['moderator_positive']}\n\n"
+                            f"Reval 1 (vs Base): {r['reval1_positive']}\n\n"
+                            f"Reval 2 (vs Reval 1): {r['reval2_positive']}"
+                        )
+
+                    with col3:
+                        st.error(
+                            f"Negative Change in Marks:\n\n"
+                            f"Moderation (vs Exam.): {r['moderator_negative']}\n\n"
+                            f"Reval 1 (vs Base): {r['reval1_negative']}\n\n"
+                            f"Reval 2 (vs Reval 1): {r['reval2_negative']}"
+                        )
+
+                    with col4:
+                        st.warning(
+                            f"No Change in Marks:\n\n"
+                            f"Moderation (vs Exam.): {r['moderator_no_change']}\n\n"
+                            f"Reval 1 (vs Base): {r['reval1_no_change']}\n\n"
+                            f"Reval 2 (vs Reval 1): {r['reval2_no_change']}"
+                        )
 
     # --- Tool Description / Help (collapsed by default) ---
     st.markdown("---")
@@ -2570,7 +3186,8 @@ explanatory comments, and generate clean or formatted Excel files.
 ### Analysis Modes
 1. **Moderation Analysis (Default)**:
    - Processes **all students** in each uploaded file using the standard moderation workflow.
-   - Generates **Cleaned File**, **Formatted File**, **College ZIP**, and **Consolidated Multi-Sheet Excel**.
+   - Generates **Cleaned File** and **College ZIP** (standard college format without `Excluded Extra Marks` or date suffix), plus **Formatted File** and **Consolidated Multi-Sheet Excel** (with `Excluded Extra Marks`, full styling, and date in filenames).
+   - Displays **Bulk Download Options** and an **Overview Table** right at the top for zero-scroll access, with per-paper smart expanders below.
    - Checks **100% Moderation Eligibility** (>10% change in >50% of moderated scripts) and shows
      the alert banner and Excel `A1` pop-up when eligible.
 2. **Revaluation Analysis**:

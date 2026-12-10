@@ -240,7 +240,7 @@ def render_login_page() -> None:
                 with st.form("svkm_login_form", clear_on_submit=False):
                     login_email = st.text_input(
                         "SVKM Email ID",
-                        placeholder="e.g. ajay.shelar@svkm.ac.in",
+                        placeholder="firstname.lastname@svkm.ac.in",
                         key="_login_email_input",
                     )
                     login_password = st.text_input(
