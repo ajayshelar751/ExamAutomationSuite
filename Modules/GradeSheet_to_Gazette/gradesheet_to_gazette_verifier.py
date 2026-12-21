@@ -3,7 +3,6 @@
 GRADESHEET TO GAZETTE VERIFIER - SVKM EXAM AUTOMATION SUITE
 ================================================================================
 Verifies Result Gazette PDFs (and optional Revaluation Gazette PDFs) against
-<<<<<<< HEAD
 issued Student Grade Sheet PDFs across BOTH legacy CBCS (9-column / consolidated
 Sem VI) AND new NEP 2020 / NCrF (10-column with Category) SVKM SAP SmartForms
 PDF layouts.
@@ -43,39 +42,6 @@ Key Capabilities:
          `Sum(Totals) == Grand Total`, `Percentage`, `GP * C == CG`, `SGPA`,
          `F`-grade zero-credit/zero-GP rule, and printed `Grade`/`GP` against
          the Gazette's own printed grading scale without overwriting PDF values.
-=======
-issued Student Grade Sheet PDFs across both CBCS (9-column) and NEP 2020 / NCrF
-(10-column with Category) SVKM SAP SmartForms layouts.
-
-Key Capabilities:
-  1. Dual-compatibility PDF extraction:
-       - Automatically handles SAP SmartForms double-drawn glyphs (APAAR ID)
-         via `page.dedupe_chars(tolerance=1.5)`.
-       - Dynamically maps 9-column (CBCS) and 10-column (NEP 2020 with Category)
-         Grade Sheet tables, plus multi-line straddling Programme titles, spaced
-         percentages, and flexible SAP/Roll/PRN spacing.
-       - Natively parses borderless pipe-delimited SVKM Result & Reval Gazettes
-         (including multi-line Page 2 course schemes, 10+ subject slots, grace
-         notations, revaluation markers, and multi-semester history blocks) with
-         seamless fallback to `Modules.Result_Gazette_to_Excel` when available.
-       - Pre-flight page classifier detects scanned/image-only pages and reports
-         them cleanly in the UI and `Parse_Warnings` Excel tab.
-  2. Overlays optional Reval Gazette changes onto Result Gazette records while
-     preserving pre-reval audit provenance (`Reval_Changes_Log`).
-  3. Aligns `Result_Gazette_Data` and `Grade_Sheet_Data` 1-to-1 by student
-     (`SAP No` / `PRN No` / `Roll No`) and by `Subject Code`, guaranteeing
-     identical row & column layout on both sheets.
-  4. Highlights every mismatching cell on BOTH sheets with solid Red fill
-     (#FF0000) and bold Yellow font (#FFFF00) plus explanatory hover comments.
-  5. Accepts known SVKM layout differences (PwD '~', Unsuccessful '--' aggregate
-     marks, grace '+N' vs summed mark, '®' marker, scheme suffix, hyphenated CC
-     titles, numeric zero-padding) by default while documenting them via Excel
-     comments; enforces strict NCrF Level verification and Unicode confusable
-     sanitization.
-  6. Runs a non-destructive mathematical invariant audit (`IA + TH == Total`,
-     `Sum(Totals) == Grand Total`, `Percentage`, `GP * C == CG`, `SGPA`) on both
-     documents without silently overwriting printed PDF values.
->>>>>>> 2bc53698978d020514d714130945b01649296cb7
 """
 
 from __future__ import annotations
@@ -150,14 +116,9 @@ except Exception:
 # SECTION 1: CORE CONSTANTS, UNICODE SANITIZATION & SHARED HELPERS
 # ==============================================================================
 
-<<<<<<< HEAD
 # Relaxed course-code regex supports both NEP codes (NICPT101) & legacy CBCS codes (UBCOMFSI.1, BBA-101)
 _FLEX_COURSE_CODE_RE = re.compile(r"^(?=.*[A-Z])(?=.*\d)[A-Z0-9][A-Z0-9._\-/]{2,15}$")
 SUBJECT_CODE_RE = _SUITE_SUBJECT_CODE_RE or _FLEX_COURSE_CODE_RE
-=======
-SUBJECT_CODE_RE = _SUITE_SUBJECT_CODE_RE or re.compile(r"^[A-Z0-9]{4,12}$")
-_COURSE_CODE_STRICT_RE = re.compile(r"^[A-Z]{2,8}[A-Z0-9]{0,4}\d{2,5}[A-Z0-9]?$")
->>>>>>> 2bc53698978d020514d714130945b01649296cb7
 
 _ROMAN_SEM_RE = re.compile(r"\bSemester\s*[-:]?\s*([IVXLCDM]+|\d+)\b", re.IGNORECASE)
 _NCRF_LEVEL_RE = re.compile(r"NCrF\s*Level\s*[:\-]?\s*(\d+(?:\.\d+)?)", re.IGNORECASE)
@@ -192,15 +153,12 @@ _TEXT_ID_COLS = {
     "SAP No", "Roll No", "PRN No", "Uni PRN", "APAAR ID", "ABC ID",
 }
 
-<<<<<<< HEAD
 _DATE_FORMATS = (
     "%d.%m.%Y", "%d/%m/%Y", "%d-%m-%Y", "%Y-%m-%d",
     "%d %B %Y", "%d %b %Y", "%d %B, %Y", "%d %b, %Y",
     "%B %d, %Y", "%b %d, %Y", "%d.%m.%y", "%d/%m/%y", "%d-%m-%y",
 )
 
-=======
->>>>>>> 2bc53698978d020514d714130945b01649296cb7
 
 def _sanitize_unicode(text: str) -> str:
     if not text:
@@ -261,12 +219,7 @@ def to_decimal(val: Any) -> Decimal | None:
     s = _norm_ws(val).replace("%", "").replace(",", "")
     if not s or s in ("--", "-", "- -", "AB", "NV", "NA", "N/A"):
         return None
-<<<<<<< HEAD
     if not re.fullmatch(r"[-+]?\d+(?:\.\d+)?", s):
-=======
-    m = re.fullmatch(r"[-+]?\d+(?:\.\d+)?", s)
-    if not m:
->>>>>>> 2bc53698978d020514d714130945b01649296cb7
         return None
     try:
         return Decimal(s)
@@ -274,7 +227,6 @@ def to_decimal(val: Any) -> Decimal | None:
         return None
 
 
-<<<<<<< HEAD
 def _norm_date_iso(val: Any) -> str:
     """Parse common SVKM date strings (`19.11.2026`, `19 November, 2026`) to `YYYY-MM-DD`."""
     s = _norm_ws(val)
@@ -297,8 +249,6 @@ def _norm_date_iso(val: Any) -> str:
     return ""
 
 
-=======
->>>>>>> 2bc53698978d020514d714130945b01649296cb7
 def parse_mark_component(val: Any) -> dict[str, Any]:
     """
     Parse a mark string (e.g. '36', '14 +10', '20$', '45#', 'AB', 'NV', '--')
@@ -554,7 +504,6 @@ def _classify_pdf_page(page: Any) -> dict[str, Any]:
         cov = (w * h) / page_area if page_area > 0 else 0.0
         if cov > max_img_cov:
             max_img_cov = cov
-<<<<<<< HEAD
 
     is_scanned_no_text = char_count < 30 and max_img_cov >= 0.60
     return {
@@ -1126,480 +1075,12 @@ def _extract_gs_programme_by_geometry(page: Any, text: str) -> str:
             y_min = (above_tops[-1] + 5.0) if above_tops else (prog_y - 18.0)
             y_max = (below_tops[0] - 4.0) if below_tops else (prog_y + 20.0)
 
-=======
-
-    is_scanned_no_text = char_count < 30 and max_img_cov >= 0.60
-    return {
-        "char_count": char_count,
-        "max_img_cov": round(max_img_cov, 3),
-        "is_scanned_no_text": is_scanned_no_text,
-    }
-
-
-# ==============================================================================
-# SECTION 2: ENHANCED NEP + CBCS PDF PARSERS (GAZETTE & GRADE SHEET)
-# ==============================================================================
-
-
-def _parse_gazette_page1_builtin(p1_text: str) -> tuple[pd.DataFrame, str]:
-    """Parse Cover Page (Page 1) metadata from SVKM Result/Reval Gazette."""
-    lines = [_norm_ws(ln) for ln in (p1_text or "").splitlines() if _norm_ws(ln)]
-    full_txt = "\n".join(lines)
-    up_full = full_txt.upper()
-
-    if "REVALUATION" in up_full:
-        exam_type = "Revaluation"
-    elif "RE-EXAM" in up_full or "ATKT" in up_full or "SUPPLEMENTARY" in up_full:
-        exam_type = "Re-Exam / ATKT"
-    else:
-        exam_type = "Regular"
-
-    college = ""
-    for ln in lines[:4]:
-        if any(k in ln.upper() for k in ("COLLEGE", "INSTITUTE", "SCHOOL", "VIDYALAYA")):
-            college = ln
-            break
-
-    sem_line = ""
-    sem_idx = -1
-    for i, ln in enumerate(lines):
-        if _ROMAN_SEM_RE.search(ln):
-            sem_line = ln
-            sem_idx = i
-            break
-
-    prog_parts = []
-    if sem_idx > 0:
-        for j in range(sem_idx - 1, -1, -1):
-            lj = lines[j]
-            up_j = lj.upper()
-            if any(
-                k in up_j
-                for k in (
-                    "NAAC", "AFFILIATED", "KELAVANI", "MANDAL", "COLLEGE",
-                    "CGPA", "GRADE", "RE-ACCREDITED", "REACCREDITED",
-                )
-            ):
-                break
-            prog_parts.append(lj)
-        prog_parts.reverse()
-    programme = _norm_ws(" ".join(prog_parts))
-
-    semester = ""
-    acad_year = ""
-    if sem_line:
-        m_ay = re.search(r"A\.?\s*Y\.?\s*[:\-]?\s*(\d{4}\s*-\s*\d{4})", sem_line, re.IGNORECASE)
-        if m_ay:
-            acad_year = _norm_academic_year(m_ay.group(1))
-            semester = _norm_ws(sem_line[: m_ay.start()].rstrip(", "))
-        else:
-            semester = sem_line
-
-    if not acad_year:
-        m_ay2 = re.search(r"A\.?\s*Y\.?\s*[:\-]?\s*(\d{4}\s*-\s*\d{4})", full_txt, re.IGNORECASE)
-        if m_ay2:
-            acad_year = _norm_academic_year(m_ay2.group(1))
-
-    exam_session = ""
-    m_ex = _EXAM_MONTH_YEAR_RE.search(full_txt)
-    if m_ex:
-        exam_session = f"{m_ex.group(1)} {m_ex.group(2)}"
-
-    rows = [
-        {"Property": "College", "Value": college},
-        {"Property": "Programme", "Value": programme},
-        {"Property": "Semester", "Value": semester},
-        {"Property": "Academic Year", "Value": acad_year},
-        {"Property": "Examination Session", "Value": exam_session},
-        {"Property": "Examination Type", "Value": exam_type},
-    ]
-    return pd.DataFrame(rows), exam_type
-
-
-def _parse_gazette_page2_builtin(page: Any) -> tuple[pd.DataFrame, dict[str, str]]:
-    """
-    Parse Page 2 (`COURSE DETAILS`) from both bordered tables and borderless
-    SAP text layouts, including multi-line wrapped Course Titles and full
-    Programme/Semester metadata printed on Page 2.
-    """
-    txt = _sanitize_unicode(page.extract_text() or "")
-    lines = [_norm_ws(ln) for ln in txt.splitlines() if _norm_ws(ln)]
-    meta_hints: dict[str, str] = {}
-
-    m_prog = re.search(
-        r"Module\s+Credits\s*&\s*Maximum\s+Marks\s+for\s+(.+)$",
-        txt,
-        re.IGNORECASE | re.MULTILINE,
-    )
-    if m_prog:
-        meta_hints["Programme"] = _norm_ws(m_prog.group(1))
-
-    for ln in lines:
-        if _ROMAN_SEM_RE.search(ln):
-            m_ay = re.search(r"A\.?\s*Y\.?\s*[:\-]?\s*(\d{4}\s*-\s*\d{4})", ln, re.IGNORECASE)
-            if m_ay:
-                meta_hints["Academic Year"] = _norm_academic_year(m_ay.group(1))
-                meta_hints["Semester"] = _norm_ws(ln[: m_ay.start()].rstrip(", "))
-            else:
-                meta_hints["Semester"] = ln.rstrip(", ")
-            break
-
-    m_ex = _EXAM_MONTH_YEAR_RE.search(txt)
-    if m_ex:
-        meta_hints["Examination Session"] = f"{m_ex.group(1)} {m_ex.group(2)}"
-
-    course_row_re = re.compile(
-        r"^([A-Z]{2,8}[A-Z0-9]{0,4}\d{2,5}[A-Z0-9]?)\s+(.+?)\s+"
-        r"(\d+(?:\.\d+)?)\s+(\d+|--|-)\s+(\d+|--|-)\s+(\d+|--|-)$"
-    )
-    courses: list[dict[str, str]] = []
-    in_course_section = False
-    for ln in lines:
-        up = ln.upper()
-        if "COURSE CODE" in up and "COURSE TITLE" in up:
-            in_course_section = True
-            continue
-        if not in_course_section:
-            if course_row_re.match(ln):
-                in_course_section = True
-            else:
-                continue
-
-        if any(k in up for k in ("CONTROLLER OF EXAMINATIONS", "PRINCIPAL", "PAGE:")):
-            break
-
-        m_row = course_row_re.match(ln)
-        if m_row:
-            courses.append(
-                {
-                    "Course Code": m_row.group(1).strip(),
-                    "Course Title": _norm_ws(m_row.group(2)),
-                    "Credits": m_row.group(3).strip(),
-                    "Internal Max Marks": m_row.group(4).strip(),
-                    "Sem End Max Marks": m_row.group(5).strip(),
-                    "Total Max Marks": m_row.group(6).strip(),
-                }
-            )
-        elif courses and not re.search(r"\d{2,}\s+\d{2,}$", ln):
-            courses[-1]["Course Title"] = _norm_ws(courses[-1]["Course Title"] + " " + ln)
-
-    df_courses = pd.DataFrame(courses)
-    if df_courses.empty and _suite_parse_page_2 is not None:
-        try:
-            df_courses = _suite_parse_page_2(page)
-        except Exception:
-            pass
-    return df_courses, meta_hints
-
-
-def _parse_gazette_result_header_meta(page_text: str) -> dict[str, str]:
-    """Extract authoritative Programme / Semester / A.Y. / Session from Result Page headers."""
-    meta: dict[str, str] = {}
-    txt = _sanitize_unicode(page_text or "")
-    lines = [_norm_ws(ln) for ln in txt.splitlines() if _norm_ws(ln)]
-    joined_hdr = " ".join(lines[:8])
-
-    m_cons = re.search(
-        r"Consolidated\s+Result\s+of\s+(.+?)\s+(Semester\s+(?:[IVXLCDM]+|\d+)(?:\s*\([^)]*\))?)\s*,?\s*"
-        r"A\.?\s*Y\.?\s*(\d{4}\s*-\s*\d{4})\s*,?\s*(?:Regular|Revaluation|Re-?Exam|ATKT|Supplementary)?\s*"
-        r"examination\s+held\s+in\s+([A-Za-z]+\s*,?\s*\d{4})",
-        joined_hdr,
-        re.IGNORECASE,
-    )
-    if m_cons:
-        meta["Programme"] = _norm_ws(m_cons.group(1))
-        meta["Semester"] = _norm_ws(m_cons.group(2))
-        meta["Academic Year"] = _norm_academic_year(m_cons.group(3))
-        meta["Examination Session"] = _norm_ws(m_cons.group(4).replace(" ,", ","))
-    return meta
-
-
-def _split_pipe_cells(line: str, prefix: str = "") -> list[str]:
-    """Split a pipe-delimited Gazette data line (`IA ... |`, `TH ... |`, `Total ... |`, `CG |`)."""
-    body = line
-    if prefix:
-        body = re.sub(rf"^{re.escape(prefix)}\s*", "", body, count=1, flags=re.IGNORECASE)
-    parts = [p.strip() for p in body.split("|")]
-    if parts and parts[-1] == "":
-        parts.pop()
-    return parts
-
-
-def _parse_gazette_total_cell(cell_text: str) -> tuple[str, str, str, str]:
-    """
-    Parse one subject cell from a Gazette `Total` row, e.g.:
-      '89 A+ 9 3'  -> ('89', 'A+', '9', '3')
-      '52 C® 5 3'  -> ('52', 'C®', '5', '3')
-      '26 F 0 0'   -> ('26', 'F', '0', '0')
-    """
-    s = _norm_ws(cell_text)
-    if not s:
-        return "", "", "", ""
-    m = re.match(
-        r"^(\d+(?:\.\d+)?(?:\s*\+\s*\d+)?[\$#®~*]*|AB[\$#®~*]*|NV[\$#®~*]*|--)\s+"
-        r"([A-Za-z][+\-]?[\$#®~*]*|--)\s+"
-        r"(\d+(?:\.\d+)?|--)\s+"
-        r"(\d+(?:\.\d+)?|--)$",
-        s,
-    )
-    if m:
-        return m.group(1).strip(), m.group(2).strip(), m.group(3).strip(), m.group(4).strip()
-
-    toks = s.split()
-    if len(toks) >= 4:
-        return " ".join(toks[:-3]), toks[-3], toks[-2], toks[-1]
-    if len(toks) == 3:
-        return toks[0], toks[1], toks[2], ""
-    if len(toks) == 2:
-        return toks[0], toks[1], "", ""
-    return s, "", "", ""
-
-
-def _parse_gazette_student_header_line(line: str) -> dict[str, str] | None:
-    """Parse Gazette student identity line."""
-    s = _norm_ws(line)
-    m = re.match(r"^(\d{2,4})\s+(\d{8,14})\s+([A-Z0-9]{2,12})\s+(.*)$", s)
-    if not m:
-        return None
-
-    sno, sap_no, roll_no, rest = m.group(1), m.group(2), m.group(3), m.group(4).strip()
-    prn_no = ""
-    apaar_id = ""
-
-    m_prn = re.match(r"^([A-Z]{2}\d{10,20}|\d{14,20})\s+(.*)$", rest)
-    if m_prn:
-        prn_no = m_prn.group(1).strip()
-        rest = m_prn.group(2).strip()
-
-    m_ap = re.search(r"^(.*?)\s+(\d{12})$", rest)
-    if m_ap:
-        rest = m_ap.group(1).strip()
-        apaar_id = m_ap.group(2).strip()
-
-    name = rest.strip()
-    gender = "Female" if name.startswith("/") else "Male"
-    return {
-        "SNo": sno,
-        "SAP No": sap_no,
-        "Roll No": roll_no,
-        "PRN No": prn_no,
-        "Candidate Full Name": name,
-        "Gender": gender,
-        "APAAR ID": apaar_id,
-    }
-
-
-def _parse_gazette_pipe_pages(
-    pages: list[Any],
-    course_title_map: dict[str, str],
-    id_label: str = "APAAR ID",
-) -> pd.DataFrame:
-    """
-    Parse borderless pipe-delimited SVKM Result / Reval Gazette pages (Pages 3+).
-    Supports arbitrary subject counts (1..15+), grace marks, revaluation markers,
-    unsuccessful records, and multi-semester summary brackets.
-    """
-    records: list[dict[str, Any]] = []
-
-    for page in pages:
-        txt = _sanitize_unicode(page.extract_text() or "")
-        if not txt or "SNo." not in txt:
-            continue
-        lines = [_norm_ws(ln) for ln in txt.splitlines() if _norm_ws(ln)]
-        i = 0
-        n_lines = len(lines)
-
-        while i < n_lines:
-            hdr = _parse_gazette_student_header_line(lines[i])
-            if not hdr:
-                i += 1
-                continue
-
-            blk_lines = [lines[i]]
-            j = i + 1
-            while j < n_lines:
-                ln_j = lines[j]
-                if ln_j.startswith("---") or ln_j.startswith("Date:") or ln_j.startswith("/ : Female"):
-                    break
-                if _parse_gazette_student_header_line(ln_j) is not None:
-                    break
-                blk_lines.append(ln_j)
-                if "[Remark:" in ln_j or "Remark:" in ln_j:
-                    j += 1
-                    break
-                j += 1
-
-            i = j
-            if len(blk_lines) < 5:
-                continue
-
-            sub_line = blk_lines[1]
-            ia_line = next((b for b in blk_lines[2:] if re.match(r"^IA\b", b, re.IGNORECASE)), "")
-            th_line = next((b for b in blk_lines[2:] if re.match(r"^TH\b", b, re.IGNORECASE)), "")
-            tot_line = next((b for b in blk_lines[2:] if re.match(r"^Total\b", b, re.IGNORECASE)), "")
-
-            cg_line = ""
-            if tot_line in blk_lines:
-                tot_pos = blk_lines.index(tot_line)
-                if tot_pos + 1 < len(blk_lines) and "|" in blk_lines[tot_pos + 1] and not blk_lines[tot_pos + 1].startswith("["):
-                    cg_line = blk_lines[tot_pos + 1]
-
-            footer_lines = [b for b in blk_lines[2:] if b.startswith("[") or "Remark:" in b]
-            footer_txt = " ".join(footer_lines)
-
-            gt_obt = ""
-            gt_max = ""
-            pct = ""
-            sub_body = sub_line
-
-            m_pct = re.search(r"(\d+(?:\.\d+)?%)\s*$", sub_body)
-            if m_pct:
-                pct = m_pct.group(1).strip()
-                sub_body = sub_body[: m_pct.start()].strip()
-
-            m_gt = re.search(r"(\d+(?:\.\d+)?)\s*/\s*(\d+(?:\.\d+)?)\s*$", sub_body)
-            if m_gt:
-                gt_obt = m_gt.group(1).strip()
-                gt_max = m_gt.group(2).strip()
-                sub_body = sub_body[: m_gt.start()].strip()
-
-            sub_codes = [tok for tok in sub_body.split() if _COURSE_CODE_STRICT_RE.match(tok)]
-            ia_cells = _split_pipe_cells(ia_line, "IA") if ia_line else []
-            th_cells = _split_pipe_cells(th_line, "TH") if th_line else []
-            tot_cells = _split_pipe_cells(tot_line, "Total") if tot_line else []
-            cg_cells = _split_pipe_cells(cg_line, "") if cg_line else []
-
-            rec: dict[str, Any] = {
-                "SNo": hdr["SNo"],
-                "SAP No": hdr["SAP No"],
-                "Roll No": hdr["Roll No"],
-                "PRN No": hdr["PRN No"],
-                "Candidate Full Name": hdr["Candidate Full Name"],
-                "Gender": hdr["Gender"],
-                id_label: hdr["APAAR ID"],
-            }
-
-            for idx_s, code in enumerate(sub_codes):
-                slot = idx_s + 1
-                ia_v = ia_cells[idx_s] if idx_s < len(ia_cells) else ""
-                th_v = th_cells[idx_s] if idx_s < len(th_cells) else ""
-                t_raw = tot_cells[idx_s] if idx_s < len(tot_cells) else ""
-                t_mrk, t_grd, t_gp, t_cred = _parse_gazette_total_cell(t_raw)
-                cg_v = cg_cells[idx_s] if idx_s < len(cg_cells) else ""
-
-                rec[f"Sub{slot} Code"] = code
-                rec[f"Sub{slot} Course Title"] = course_title_map.get(code, "")
-                rec[f"Sub{slot} IA Marks"] = ia_v
-                rec[f"Sub{slot} TH Marks"] = th_v
-                rec[f"Sub{slot} Total Marks"] = t_mrk
-                rec[f"Sub{slot} Grade"] = t_grd
-                rec[f"Sub{slot} GP"] = t_gp
-                rec[f"Sub{slot} Credits (C)"] = t_cred
-                rec[f"Sub{slot} CG"] = cg_v
-
-            rec["Total Marks Obt."] = gt_obt
-            rec["Max Total Marks"] = gt_max
-            rec["Percentage"] = pct
-
-            for m_sb in re.finditer(
-                r"\[Semester\s+([IVXLCDM]+|\d+)\s*:\s*([^\]]+)\]",
-                footer_txt,
-                re.IGNORECASE,
-            ):
-                s_tok = m_sb.group(1).upper()
-                s_inner = m_sb.group(2)
-                m_c = re.search(r"\bC-([^,\]]+)", s_inner)
-                m_cg = re.search(r"\bCG-([^,\]]+)", s_inner)
-                m_sgpa = re.search(r"\bSGPA-([^,\]]+)", s_inner)
-                c_val = m_c.group(1).strip() if m_c else ""
-                cg_sum = m_cg.group(1).strip() if m_cg else ""
-                sgpa_val = m_sgpa.group(1).strip() if m_sgpa else ""
-                if c_val and set(c_val) == {"-"}:
-                    c_val = "--"
-                if cg_sum and set(cg_sum) == {"-"}:
-                    cg_sum = "--"
-                if sgpa_val and set(sgpa_val) == {"-"}:
-                    sgpa_val = "--"
-                rec[f"Sem_{s_tok}_Credits"] = c_val
-                rec[f"Sem_{s_tok}_CG"] = cg_sum
-                rec[f"Sem_{s_tok}_SGPA"] = sgpa_val
-
-            m_rem = re.search(
-                r"\[Remark\s*:\s*([^:\]]+?)(?:\s*:\s*Grade\s*-?\s*([^\]]*))?\]",
-                footer_txt,
-                re.IGNORECASE,
-            )
-            if m_rem:
-                rec["Result Status"] = _norm_ws(m_rem.group(1))
-                grd_tok = _norm_ws(m_rem.group(2) or "")
-                if grd_tok.startswith("-"):
-                    grd_tok = "--" if set(grd_tok) == {"-"} else grd_tok.lstrip("-")
-                rec["Grade"] = grd_tok
-            else:
-                rec["Result Status"] = ""
-                rec["Grade"] = ""
-
-            m_tc = re.search(r"Total\s+Credit[s]?\s*[:\-]\s*([\d.]+)", footer_txt, re.IGNORECASE)
-            m_cgpa = re.search(r"\bCGPA\s*[:\-]\s*([\d.]+|--)", footer_txt, re.IGNORECASE)
-            m_fgrd = re.search(r"Final\s+Grade\s*[:\-]\s*([A-Za-z+\-]+|--)", footer_txt, re.IGNORECASE)
-            m_cpct = re.search(r"Cumulative\s+Percentage\s*[:\-]\s*([\d.]+%?|--)", footer_txt, re.IGNORECASE)
-            if m_tc:
-                rec["Total Credit"] = m_tc.group(1).strip()
-            if m_cgpa:
-                rec["CGPA"] = m_cgpa.group(1).strip()
-            if m_fgrd:
-                rec["Final Grade"] = m_fgrd.group(1).strip()
-            if m_cpct:
-                rec["Cumulative Percentage"] = m_cpct.group(1).strip()
-
-            records.append(rec)
-
-    return pd.DataFrame(records)
-
-
-def _extract_gs_programme_by_geometry(page: Any, text: str) -> str:
-    """
-    Extract Grade Sheet `Programme` robustly even when the label `Programme :`
-    vertically straddles a 2-line wrapped Programme name (standard NEP SmartForm).
-    """
-    try:
-        words = page.extract_words(use_text_flow=False) or []
-    except Exception:
-        words = []
-
-    if words:
-        roll_y = None
-        prog_y = None
-        year_y = None
-        colon_x = 158.0
-
-        for w in words:
-            wt = _sanitize_unicode(w.get("text", ""))
-            top = float(w.get("top", 0))
-            x0 = float(w.get("x0", 0))
-            if x0 < 140:
-                if wt == "Student" and roll_y is None and top > 85:
-                    roll_y = top
-                elif wt == "Programme":
-                    prog_y = top
-                elif wt == "Year" and year_y is None and top > 125:
-                    year_y = top
-            elif wt == ":" and prog_y is not None and abs(top - prog_y) <= 8:
-                colon_x = float(w.get("x1", 158.0))
-
-        if prog_y is not None:
-            y_min = (roll_y + 6.0) if roll_y is not None else (prog_y - 16.0)
-            y_max = (year_y - 4.0) if year_y is not None else (prog_y + 18.0)
->>>>>>> 2bc53698978d020514d714130945b01649296cb7
             val_words = [
                 w
                 for w in words
                 if float(w.get("x0", 0)) >= colon_x - 2.0
                 and y_min <= float(w.get("top", 0)) <= y_max
-<<<<<<< HEAD
                 and float(w.get("x0", 0)) > label_x_max - 20.0
-=======
->>>>>>> 2bc53698978d020514d714130945b01649296cb7
             ]
             val_words.sort(key=lambda w: (round(float(w["top"]) / 4.0), float(w["x0"])))
             stitched = _norm_ws(" ".join(w["text"] for w in val_words))
@@ -1656,7 +1137,6 @@ def _map_gs_table_columns(header_row: list[Any]) -> dict[str, int]:
             "code": 0, "title": 1, "category": 2, "credits": 3,
             "ca_max": 4, "ca_marks": 5, "ese_max": 6, "ese_marks": 7,
             "total": 8, "grade": 9,
-<<<<<<< HEAD
         }
     else:
         defaults = {
@@ -1716,21 +1196,8 @@ def _enrich_gs_raw_markers_dynamic(tables: list[list[list[Any]]], profile: dict[
             "ESE Marks Raw": _g("ese_marks"),
             "Total Marks Raw": _g("total"),
             "Grade Raw": _g("grade"),
-=======
->>>>>>> 2bc53698978d020514d714130945b01649296cb7
         }
-    else:
-        defaults = {
-            "code": 0, "title": 1, "credits": 2,
-            "ca_max": 3, "ca_marks": 4, "ese_max": 5, "ese_marks": 6,
-            "total": 7, "grade": 8,
-        }
-    for k, v in defaults.items():
-        if k not in col_map and v < ncols:
-            col_map[k] = v
-    return col_map
 
-<<<<<<< HEAD
     for sub in profile.get("Subjects", []):
         raw_info = raw_by_code.get(_norm_ws(sub.get("Subject Code", "")))
         if raw_info:
@@ -1771,22 +1238,6 @@ def _parse_gradesheet_page_enhanced(dedup_page: Any, page_num: int, filename: st
     txt = _sanitize_unicode(dedup_page.extract_text() or "")
     if tables is None:
         tables = dedup_page.extract_tables() or []
-=======
-
-def _parse_gradesheet_page_enhanced(page: Any, page_num: int, filename: str) -> dict[str, Any]:
-    """
-    Extract a complete student profile from a Grade Sheet PDF page.
-    Automatically deduplicates double-drawn SAP SmartForms glyphs (e.g. APAAR ID),
-    maps 9-column CBCS & 10-column NEP tables dynamically, and collapses spaced
-    percentage strings (`8 7 . 6 7` -> `87.67`).
-    """
-    try:
-        dedup_page = page.dedupe_chars(tolerance=1.5)
-    except Exception:
-        dedup_page = page
-
-    txt = _sanitize_unicode(dedup_page.extract_text() or "")
->>>>>>> 2bc53698978d020514d714130945b01649296cb7
 
     printed_name = ""
     m_name = re.search(r"Name\s+of\s+the\s+Student\s*:\s*([^\n]+)", txt, re.IGNORECASE)
@@ -1798,11 +1249,7 @@ def _parse_gradesheet_page_enhanced(page: Any, page_num: int, filename: str) -> 
     sap_no = ""
     roll_no = ""
     m_sr = re.search(
-<<<<<<< HEAD
         r"Student\s+No\.?\s*/\s*Roll\s+No\.?\s*:\s*(\d{7,15})\s*(?:/\s*)?([A-Z0-9\-/]+)?",
-=======
-        r"Student\s+No\.?\s*/\s*Roll\s+No\.?\s*:\s*(\d{7,15})\s*(?:/\s*)?([A-Z0-9\-]+)?",
->>>>>>> 2bc53698978d020514d714130945b01649296cb7
         txt,
         re.IGNORECASE,
     )
@@ -1841,7 +1288,6 @@ def _parse_gradesheet_page_enhanced(page: Any, page_num: int, filename: str) -> 
     if m_ex:
         exam_session = _norm_ws(m_ex.group(1))
 
-<<<<<<< HEAD
     declared_date = ""
     m_dec = re.search(r"RESULT\s+DECLARED\s+ON\s*:\s*([^\n]+)", txt, re.IGNORECASE)
     if m_dec:
@@ -1851,34 +1297,14 @@ def _parse_gradesheet_page_enhanced(page: Any, page_num: int, filename: str) -> 
 
     subjects: list[dict[str, Any]] = []
     course_table, _ = _detect_gs_course_table(tables)
-=======
-    subjects: list[dict[str, Any]] = []
-    tables = dedup_page.extract_tables() or []
-    course_table = None
-    for tbl in tables:
-        if tbl and tbl[0] and any("CODE" in _norm_ws(c).upper() for c in tbl[0]):
-            course_table = tbl
-            break
-    if course_table is None and tables:
-        course_table = tables[0]
->>>>>>> 2bc53698978d020514d714130945b01649296cb7
 
     if course_table and len(course_table) >= 2:
         cmap = _map_gs_table_columns(course_table[0])
         for row in course_table[1:]:
             if not row:
                 continue
-<<<<<<< HEAD
             code_raw = _norm_ws(str(row[cmap["code"]] or "").replace("\n", " ")) if cmap["code"] < len(row) else ""
             if not _is_valid_course_code(code_raw):
-=======
-            code_raw = _norm_ws(row[cmap["code"]]) if cmap["code"] < len(row) else ""
-            if not code_raw:
-                continue
-            if "\n" in str(row[cmap["code"]] or ""):
-                code_raw = _norm_ws(str(row[cmap["code"]]).replace("\n", " "))
-            if not (_COURSE_CODE_STRICT_RE.match(code_raw) or SUBJECT_CODE_RE.match(code_raw)):
->>>>>>> 2bc53698978d020514d714130945b01649296cb7
                 continue
 
             def _get(k: str) -> str:
@@ -1913,10 +1339,7 @@ def _parse_gradesheet_page_enhanced(page: Any, page_num: int, filename: str) -> 
                 }
             )
 
-<<<<<<< HEAD
     # Footer summary parsing — supports both single-line NEP & multi-line CBCS footers
-=======
->>>>>>> 2bc53698978d020514d714130945b01649296cb7
     marks_obt = ""
     max_total = ""
     percentage = ""
@@ -1926,15 +1349,9 @@ def _parse_gradesheet_page_enhanced(page: Any, page_num: int, filename: str) -> 
     remark = ""
 
     m_agg = re.search(
-<<<<<<< HEAD
         r"(?:AGGREGATE|TOTAL)\s+MARKS\s*:\s*([^\n:]+?)(?=\s+PERCENTAGE\s*:|\s+CREDITS|\s*$)",
         txt,
         re.IGNORECASE | re.MULTILINE,
-=======
-        r"AGGREGATE\s+MARKS\s*:\s*(.*?)\s+PERCENTAGE\s*:",
-        txt,
-        re.IGNORECASE,
->>>>>>> 2bc53698978d020514d714130945b01649296cb7
     )
     if m_agg:
         agg_raw = re.sub(r"\s+", "", m_agg.group(1))
@@ -1942,7 +1359,6 @@ def _parse_gradesheet_page_enhanced(page: Any, page_num: int, filename: str) -> 
             parts = agg_raw.split("/", 1)
             marks_obt, max_total = parts[0].strip(), parts[1].strip()
         elif agg_raw:
-<<<<<<< HEAD
             marks_obt = "--" if set(agg_raw) == {"-"} else agg_raw
             max_total = marks_obt
 
@@ -1950,51 +1366,29 @@ def _parse_gradesheet_page_enhanced(page: Any, page_num: int, filename: str) -> 
         r"(?<!OVERALL\s)PERCENTAGE\s*:\s*([^\n:]+?)(?=\s+CREDITS|\s+SGPA|\s+GRADE|\s*$)",
         txt,
         re.IGNORECASE | re.MULTILINE,
-=======
-            marks_obt = agg_raw
-            max_total = agg_raw
-
-    m_pct = re.search(
-        r"PERCENTAGE\s*:\s*(.*?)\s+CREDITS\s+EARNED\s*:",
-        txt,
-        re.IGNORECASE,
->>>>>>> 2bc53698978d020514d714130945b01649296cb7
     )
     if m_pct:
         pct_compact = re.sub(r"\s+", "", m_pct.group(1)).replace("%", "")
         percentage = "--" if (pct_compact and set(pct_compact) == {"-"}) else pct_compact
 
     m_cred = re.search(
-<<<<<<< HEAD
         r"(?<!TOTAL\s)CREDITS\s+EARNED\s*:\s*([^\n:]+?)(?=\s+SGPA|\s+GRADE|\s+REMARK|\s*$)",
         txt,
         re.IGNORECASE | re.MULTILINE,
-=======
-        r"CREDITS\s+EARNED\s*:\s*(.*?)\s+SGPA\s*:",
-        txt,
-        re.IGNORECASE,
->>>>>>> 2bc53698978d020514d714130945b01649296cb7
     )
     if m_cred:
         c_compact = re.sub(r"\s+", "", m_cred.group(1))
         sem_credits = "--" if (c_compact and set(c_compact) == {"-"}) else c_compact
 
     m_sgpa = re.search(
-<<<<<<< HEAD
         r"\bSGPA\s*:\s*([^\n:]+?)(?=\s+GRADE|\s+REMARK|\s*$)",
         txt,
         re.IGNORECASE | re.MULTILINE,
-=======
-        r"SGPA\s*:\s*(.*?)\s+GRADE\s*:",
-        txt,
-        re.IGNORECASE,
->>>>>>> 2bc53698978d020514d714130945b01649296cb7
     )
     if m_sgpa:
         sg_compact = re.sub(r"\s+", "", m_sgpa.group(1))
         sgpa = "--" if (sg_compact and set(sg_compact) == {"-"}) else sg_compact
 
-<<<<<<< HEAD
     m_grd = re.search(r"(?:SGPA\s*:[^\n]*?|^)\bGRADE\s*:\s*([^\n]+)", txt, re.IGNORECASE | re.MULTILINE)
     if m_grd:
         g_tok = re.split(r"\b(?:REMARK|RESULT|EXAMINATION|CONTROLLER)\b", m_grd.group(1), maxsplit=1, flags=re.IGNORECASE)[0]
@@ -2007,23 +1401,6 @@ def _parse_gradesheet_page_enhanced(page: Any, page_num: int, filename: str) -> 
 
     # Optional consolidated semester history (inline text + secondary tables)
     sem_history: dict[str, str] = _extract_gs_secondary_history_tables(tables, course_table)
-=======
-    m_grd = re.search(r"SGPA\s*:[^\n]*?GRADE\s*:\s*([^\n]+)", txt, re.IGNORECASE)
-    if m_grd:
-        g_compact = re.sub(r"\s+", "", m_grd.group(1))
-        sem_grade = "--" if (g_compact and set(g_compact) == {"-"}) else g_compact
-
-    m_rem = re.search(r"REMARK\s*:\s*([^\n]+)", txt, re.IGNORECASE)
-    if m_rem:
-        remark = _norm_ws(m_rem.group(1))
-
-    sem_history: dict[str, str] = {}
-    tot_credits_earned = ""
-    cgpa = ""
-    final_grade = ""
-    overall_pct = ""
-
->>>>>>> 2bc53698978d020514d714130945b01649296cb7
     for m_hist in re.finditer(
         r"Semester\s+([IVXLCDM]+|\d+)\s*[:\-]?\s*Credits?\s*[:\-]?\s*([\d.]+|--)\s*[,]?\s*SGPA\s*[:\-]?\s*([\d.]+|--)",
         txt,
@@ -2033,14 +1410,11 @@ def _parse_gradesheet_page_enhanced(page: Any, page_num: int, filename: str) -> 
         sem_history[f"Sem {st_tok} Credits"] = m_hist.group(2).strip()
         sem_history[f"Sem {st_tok} SGPA"] = m_hist.group(3).strip()
 
-<<<<<<< HEAD
     tot_credits_earned = ""
     cgpa = ""
     final_grade = ""
     overall_pct = ""
 
-=======
->>>>>>> 2bc53698978d020514d714130945b01649296cb7
     m_cgpa = re.search(r"\bCGPA\s*:\s*([\d.]+|--)", txt, re.IGNORECASE)
     if m_cgpa:
         cgpa = m_cgpa.group(1).strip()
@@ -2054,11 +1428,7 @@ def _parse_gradesheet_page_enhanced(page: Any, page_num: int, filename: str) -> 
     if m_opct:
         overall_pct = re.sub(r"\s+", "", m_opct.group(1)).replace("%", "")
 
-<<<<<<< HEAD
     return {
-=======
-    profile = {
->>>>>>> 2bc53698978d020514d714130945b01649296cb7
         "Source File": filename,
         "Page No": page_num,
         "SAP No": sap_no,
@@ -2072,10 +1442,7 @@ def _parse_gradesheet_page_enhanced(page: Any, page_num: int, filename: str) -> 
         "Year & Semester": year_sem,
         "Academic Year": acad_year,
         "Exam Session": exam_session,
-<<<<<<< HEAD
         "Result Declared Date": declared_date,
-=======
->>>>>>> 2bc53698978d020514d714130945b01649296cb7
         "Subjects": subjects,
         "Marks Obtained": marks_obt,
         "Max Total Marks": max_total,
@@ -2092,7 +1459,6 @@ def _parse_gradesheet_page_enhanced(page: Any, page_num: int, filename: str) -> 
         "Remark Adjustment Marked": "Yes" if "$" in remark else "No",
     }
 
-<<<<<<< HEAD
 
 def _parse_gradesheet_page_hybrid(page: Any, page_num: int, filename: str) -> dict[str, Any]:
     """
@@ -2157,33 +1523,13 @@ def _parse_gradesheet_page_hybrid(page: Any, page_num: int, filename: str) -> di
         if not _norm_ws(enh_prof.get(k)) and _norm_ws(suite_prof.get(k)):
             enh_prof[k] = suite_prof[k]
     return enh_prof
-=======
-    if _suite_parse_grade_sheet_page is not None and (not profile["Subjects"] or not profile["Candidate Full Name"]):
-        try:
-            leg = _suite_parse_grade_sheet_page(dedup_page, page_num, filename)
-            for k, v in leg.items():
-                if not profile.get(k) and v:
-                    profile[k] = v
-            if leg.get("Gender") == "Female" and profile.get("Candidate Full Name") and not profile["Printed Name"].startswith("/"):
-                profile["Printed Name"] = "/" + profile["Candidate Full Name"].lstrip("/")
-        except Exception:
-            pass
-
-    return profile
->>>>>>> 2bc53698978d020514d714130945b01649296cb7
 
 
 def extract_gazette_bundle(file_bytes: bytes, filename: str, role: str = "Result Gazette") -> dict[str, Any]:
     """
-<<<<<<< HEAD
     Extract Page 1 metadata, Page 2 course scheme, grading scale, declaration date,
     and student records from a Result Gazette or Reval Gazette PDF using a
     Suite-First + NEP-Augmented dual-parser strategy.
-=======
-    Extract Page 1 metadata, Page 2 course scheme, and student records from a
-    Result Gazette or Reval Gazette PDF, with pre-flight scan detection and
-    authoritative Programme/Semester metadata fallback.
->>>>>>> 2bc53698978d020514d714130945b01649296cb7
     """
     parse_warnings: list[dict[str, Any]] = []
 
@@ -2200,7 +1546,6 @@ def extract_gazette_bundle(file_bytes: bytes, filename: str, role: str = "Result
                         "SAP No": "",
                         "Student Name": "",
                         "Warning Type": "Scanned / Image-Only Page",
-<<<<<<< HEAD
                         "Details": f"Page {p_idx + 1} has only {diag['char_count']} selectable characters and {int(diag['max_img_cov'] * 100)}% image coverage. Re-export as a native digital PDF from SAP.",
                     }
                 )
@@ -2226,22 +1571,11 @@ def extract_gazette_bundle(file_bytes: bytes, filename: str, role: str = "Result
                 pass
 
         # Page 2: Run BOTH suite & built-in parsers and keep whichever extracted more courses
-=======
-                        "Details": f"Page {p_idx + 1} has only {diag['char_count']} selectable characters and {int(diag['max_img_cov'] * 100)}% image coverage. Re-export as a native digital PDF from SAP or run OCR first.",
-                    }
-                )
-
-        p1_text = _sanitize_unicode(pdf.pages[0].extract_text() or "") if total_pages else ""
-        df_p1, exam_type = _parse_gazette_page1_builtin(p1_text)
-        p1_dict = dict(zip(df_p1["Property"], df_p1["Value"])) if not df_p1.empty else {}
-
->>>>>>> 2bc53698978d020514d714130945b01649296cb7
         df_p2 = pd.DataFrame()
         p2_meta_hints: dict[str, str] = {}
         for p_idx in range(min(3, total_pages)):
             cand_text = _sanitize_unicode(pdf.pages[p_idx].extract_text() or "")
             if p_idx == 1 or "COURSE DETAILS" in cand_text.upper() or "COURSE CODE" in cand_text.upper():
-<<<<<<< HEAD
                 cand_built, hints = _parse_gazette_page2_builtin(pdf.pages[p_idx])
                 cand_suite = pd.DataFrame()
                 if _suite_parse_page_2 is not None:
@@ -2262,22 +1596,10 @@ def extract_gazette_bundle(file_bytes: bytes, filename: str, role: str = "Result
         grading_scale: list[dict[str, Any]] = []
         declared_date = ""
         for p_idx in range(min(6, total_pages)):
-=======
-                cand_p2, hints = _parse_gazette_page2_builtin(pdf.pages[p_idx])
-                if not cand_p2.empty:
-                    df_p2 = cand_p2
-                    p2_meta_hints = hints
-                    break
-
-        res_hdr_meta: dict[str, str] = {}
-        header_probe = ""
-        for p_idx in range(min(5, total_pages)):
->>>>>>> 2bc53698978d020514d714130945b01649296cb7
             pt = _sanitize_unicode(pdf.pages[p_idx].extract_text() or "")
             header_probe += "\n" + pt
             if not res_hdr_meta and "CONSOLIDATED RESULT OF" in pt.upper():
                 res_hdr_meta = _parse_gazette_result_header_meta(pt)
-<<<<<<< HEAD
             if not grading_scale and ("GRADE" in pt.upper() and ">=" in pt):
                 grading_scale = _parse_gazette_grading_scale(pt)
             if not declared_date and p_idx >= 1:
@@ -2285,24 +1607,15 @@ def extract_gazette_bundle(file_bytes: bytes, filename: str, role: str = "Result
 
         # Authoritative Programme/Semester fallback chain:
         # Repair missing or truncated Page 1 Programme using Result Page header / Page 2
-=======
-
->>>>>>> 2bc53698978d020514d714130945b01649296cb7
         for field_k in ("Programme", "Semester", "Academic Year", "Examination Session"):
             p1_v = _norm_ws(p1_dict.get(field_k, ""))
             best_v = _norm_ws(res_hdr_meta.get(field_k) or p2_meta_hints.get(field_k) or "")
             if best_v and (not p1_v or (field_k == "Programme" and len(best_v) > len(p1_v))):
                 p1_dict[field_k] = best_v
-<<<<<<< HEAD
         if declared_date:
             p1_dict["Result Declared Date"] = declared_date
 
         df_p1 = pd.DataFrame([{"Property": k, "Value": v} for k, v in p1_dict.items()])
-=======
-
-        df_p1 = pd.DataFrame([{"Property": k, "Value": v} for k, v in p1_dict.items()])
-
->>>>>>> 2bc53698978d020514d714130945b01649296cb7
         id_label = "APAAR ID" if re.search(r"APAAR\s*ID", header_probe, re.IGNORECASE) else "ABC ID"
         course_map = (
             dict(zip(df_p2["Course Code"], df_p2["Course Title"]))
@@ -2310,31 +1623,18 @@ def extract_gazette_bundle(file_bytes: bytes, filename: str, role: str = "Result
             else {}
         )
 
-<<<<<<< HEAD
         # Dual-path student extraction: run Suite parser (if present) AND Built-in Pipe parser,
         # selecting the richer result (preferring Suite on exact tie for 100% legacy compatibility)
         df_suite_res = pd.DataFrame()
         if _suite_parse_result_pages is not None:
             try:
                 df_suite_res = _suite_parse_result_pages(
-=======
-        df_result = _parse_gazette_pipe_pages(pdf.pages, course_title_map=course_map, id_label=id_label)
-
-        if df_result.empty and _suite_parse_result_pages is not None:
-            try:
-                df_result = _suite_parse_result_pages(
->>>>>>> 2bc53698978d020514d714130945b01649296cb7
                     pdf.pages,
                     course_title_map=course_map,
                     exam_type=exam_type,
                 )
-<<<<<<< HEAD
                 if id_label == "APAAR ID" and "ABC ID" in df_suite_res.columns:
                     df_suite_res = df_suite_res.rename(columns={"ABC ID": "APAAR ID"})
-=======
-                if id_label == "APAAR ID" and "ABC ID" in df_result.columns:
-                    df_result = df_result.rename(columns={"ABC ID": "APAAR ID"})
->>>>>>> 2bc53698978d020514d714130945b01649296cb7
             except Exception as exc:
                 parse_warnings.append(
                     {
@@ -2343,7 +1643,6 @@ def extract_gazette_bundle(file_bytes: bytes, filename: str, role: str = "Result
                         "Page No": 0,
                         "SAP No": "",
                         "Student Name": "",
-<<<<<<< HEAD
                         "Warning Type": "Suite Gazette Parser Error",
                         "Details": f"Suite parser raised {type(exc).__name__}: {exc}; fell back to built-in parser.",
                     }
@@ -2364,13 +1663,6 @@ def extract_gazette_bundle(file_bytes: bytes, filename: str, role: str = "Result
         else:
             df_result = df_pipe_res
 
-=======
-                        "Warning Type": "Parser Fallback Error",
-                        "Details": f"Legacy gazette parser raised {type(exc).__name__}: {exc}",
-                    }
-                )
-
->>>>>>> 2bc53698978d020514d714130945b01649296cb7
     if df_result.empty:
         parse_warnings.append(
             {
@@ -2454,14 +1746,8 @@ def extract_gazette_bundle(file_bytes: bytes, filename: str, role: str = "Result
 
 def extract_gradesheet_bundle(file_bytes: bytes, filename: str) -> dict[str, Any]:
     """
-<<<<<<< HEAD
     Extract all student Grade Sheet profiles from a Grade Sheet PDF using the
     Suite-First + NEP-Augmented hybrid parser.
-=======
-    Extract all student Grade Sheet profiles from a Grade Sheet PDF.
-    Handles SAP SmartForms doubled glyphs, 9-col CBCS & 10-col NEP tables,
-    continuation pages, duplicate SAP alerts, and scanned-page diagnostics.
->>>>>>> 2bc53698978d020514d714130945b01649296cb7
     """
     profiles_by_key: dict[str, dict[str, Any]] = {}
     ordered_keys: list[str] = []
@@ -2486,11 +1772,7 @@ def extract_gradesheet_bundle(file_bytes: bytes, filename: str) -> dict[str, Any
                 )
                 continue
 
-<<<<<<< HEAD
             prof = _parse_gradesheet_page_hybrid(page, p_num, filename)
-=======
-            prof = _parse_gradesheet_page_enhanced(page, p_num, filename)
->>>>>>> 2bc53698978d020514d714130945b01649296cb7
 
             if not prof.get("Candidate Full Name") or not prof.get("Subjects"):
                 parse_warnings.append(
@@ -2537,11 +1819,7 @@ def extract_gradesheet_bundle(file_bytes: bytes, filename: str) -> dict[str, Any
                         "Marks Obtained", "Max Total Marks", "Percentage",
                         "Sem Credits Earned", "SGPA", "Sem Grade",
                         "Total Credits Earned", "CGPA", "Final Grade",
-<<<<<<< HEAD
                         "Overall Percentage", "Result Remark", "Result Declared Date",
-=======
-                        "Overall Percentage", "Result Remark",
->>>>>>> 2bc53698978d020514d714130945b01649296cb7
                     ):
                         if not existing.get(f_key) and prof.get(f_key):
                             existing[f_key] = prof[f_key]
@@ -2581,11 +1859,7 @@ def cached_extract_gradesheet(file_hash: str, _file_bytes: bytes, filename: str)
 
 
 # ==============================================================================
-<<<<<<< HEAD
 # SECTION 3: COHORT PAIRING & HARDENED REVAL GAZETTE OVERLAY ENGINE
-=======
-# SECTION 3: COHORT PAIRING & REVAL GAZETTE OVERLAY ENGINE
->>>>>>> 2bc53698978d020514d714130945b01649296cb7
 # ==============================================================================
 
 
@@ -2803,10 +2077,7 @@ def apply_reval_overlay(
         sem_cred = _norm_ws(row.get(f"Sem_{sem_tok}_Credits", "")) if sem_tok else ""
         sem_sgpa = _norm_ws(row.get(f"Sem_{sem_tok}_SGPA", "")) if sem_tok else ""
         sem_cg = _norm_ws(row.get(f"Sem_{sem_tok}_CG", "")) if sem_tok else ""
-<<<<<<< HEAD
         decl_dt = _norm_ws(row.get("Result Declared Date", "")) or _norm_ws(meta.get("Result Declared Date", ""))
-=======
->>>>>>> 2bc53698978d020514d714130945b01649296cb7
 
         sem_hist = {}
         for c in row.index:
@@ -2974,7 +2245,6 @@ def apply_reval_overlay(
 
 
 # ==============================================================================
-<<<<<<< HEAD
 # SECTION 4: NON-DESTRUCTIVE MATHEMATICAL & GRADING-SCALE INVARIANT AUDIT
 # ==============================================================================
 
@@ -3017,22 +2287,6 @@ def run_math_invariant_audit(
     """
     issues: list[dict[str, Any]] = []
     scale = grading_scale or []
-=======
-# SECTION 4: NON-DESTRUCTIVE MATHEMATICAL INVARIANT AUDIT
-# ==============================================================================
-
-
-def run_math_invariant_audit(
-    eff_gz_students: dict[str, dict[str, Any]],
-    gs_students: dict[str, dict[str, Any]],
-) -> pd.DataFrame:
-    """
-    Independently verify arithmetic invariants on both Gazette and Grade Sheet
-    records WITHOUT overwriting extracted values. Catches both extraction errors
-    and genuine ERP printing/calculation bugs.
-    """
-    issues: list[dict[str, Any]] = []
->>>>>>> 2bc53698978d020514d714130945b01649296cb7
 
     def _audit_one_set(records: dict[str, dict[str, Any]], doc_label: str) -> None:
         for _, rec in records.items():
@@ -3058,10 +2312,7 @@ def run_math_invariant_audit(
                 tot_max = to_decimal(sub.get("Total Max", "")) or (
                     (ca_max + ese_max) if (ca_max is not None and ese_max is not None) else None
                 )
-<<<<<<< HEAD
                 base_grade, _ = normalize_grade_token(sub.get("Grade", ""))
-=======
->>>>>>> 2bc53698978d020514d714130945b01649296cb7
 
                 if ca_p["numeric_marks"] is not None and ca_max is not None and ca_p["numeric_marks"] > ca_max:
                     issues.append(
@@ -3098,7 +2349,6 @@ def run_math_invariant_audit(
                             }
                         )
 
-<<<<<<< HEAD
                 # Dynamic Grading Scale validation (for passing subjects; F can occur from CA/ESE head failure)
                 if scale and base_grade and base_grade not in ("F", "AB", "NV", "--") and tot_p["numeric_marks"] is not None and tot_max and tot_max > 0:
                     sub_pct = (tot_p["numeric_marks"] * Decimal("100") / tot_max).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
@@ -3126,8 +2376,6 @@ def run_math_invariant_audit(
                                 }
                             )
 
-=======
->>>>>>> 2bc53698978d020514d714130945b01649296cb7
                 if tot_p["numeric_marks"] is not None:
                     sum_totals += tot_p["numeric_marks"]
                 elif not tot_p["is_absent"]:
@@ -3142,7 +2390,6 @@ def run_math_invariant_audit(
                     gp_d = to_decimal(sub.get("GP", ""))
                     ec_d = to_decimal(sub.get("Earned Credits", ""))
                     cg_d = to_decimal(sub.get("CG", ""))
-<<<<<<< HEAD
 
                     # F-grade must have GP == 0 and Earned Credits == 0
                     if base_grade == "F":
@@ -3178,8 +2425,6 @@ def run_math_invariant_audit(
                                 }
                             )
 
-=======
->>>>>>> 2bc53698978d020514d714130945b01649296cb7
                     if gp_d is not None and ec_d is not None and cg_d is not None:
                         if (gp_d * ec_d) != cg_d:
                             issues.append(
@@ -3342,24 +2587,19 @@ def _compare_values(
     if m_sub:
         sub_suffix = m_sub.group(1)
 
-<<<<<<< HEAD
     # 1. Exact IDs & Subject Code
-=======
->>>>>>> 2bc53698978d020514d714130945b01649296cb7
     if col_name in ("SAP No", "Roll No", "PRN No", "APAAR ID", "ABC ID") or sub_suffix == "Code":
         if gz_s.upper() == gs_s.upper() and gz_s != "":
             return "MATCH", ""
         return "MISMATCH", f"Identifier mismatch: Gazette='{gz_s or 'Blank'}' vs Grade Sheet='{gs_s or 'Blank'}'."
 
+    # 2. Gender
     if col_name == "Gender":
         if gz_s.upper() == gs_s.upper():
             return "MATCH", ""
         return "MISMATCH", f"Gender mismatch: Gazette='{gz_s or 'Blank'}' vs Grade Sheet='{gs_s or 'Blank'}'."
 
-<<<<<<< HEAD
     # 3. Candidate Full Name (Female '/' enforced strictly by default; PwD '~' accepted with comment)
-=======
->>>>>>> 2bc53698978d020514d714130945b01649296cb7
     if col_name == "Candidate Full Name":
         gz_base, gz_slash, gz_tilde = _strip_name_markers(gz_s)
         gs_base, gs_slash, gs_tilde = _strip_name_markers(gs_s)
@@ -3380,10 +2620,7 @@ def _compare_values(
             return ("MISMATCH" if strict_literal_mode else "ACCEPTED_DIFF"), note
         return "MISMATCH", f"Candidate Name mismatch: Gazette='{gz_s}' vs Grade Sheet='{gs_s}'."
 
-<<<<<<< HEAD
     # 4. Metadata fields (Programme, Semester + strict NCrF Level, Academic Year, Exam Session, Declared Date)
-=======
->>>>>>> 2bc53698978d020514d714130945b01649296cb7
     if col_name == "Programme":
         if _norm_programme(gz_s, False) == _norm_programme(gs_s, False):
             return "MATCH", ""
@@ -3396,17 +2633,10 @@ def _compare_values(
         gz_sem, gz_ncrf = _parse_semester_and_ncrf(gz_s)
         gs_sem, gs_ncrf = _parse_semester_and_ncrf(gs_s)
         if gz_sem and gz_sem == gs_sem:
-<<<<<<< HEAD
             if gz_ncrf != gs_ncrf:
                 return (
                     "MISMATCH",
                     f"NCrF Level mismatch: Gazette='{gz_ncrf or 'Missing'}' vs Grade Sheet='{gs_ncrf or 'Missing'}'.",
-=======
-            if gz_ncrf and gs_ncrf and gz_ncrf != gs_ncrf:
-                return (
-                    "MISMATCH",
-                    f"NCrF Level mismatch: Gazette='NCrF Level {gz_ncrf}' vs Grade Sheet='NCrF Level {gs_ncrf}'.",
->>>>>>> 2bc53698978d020514d714130945b01649296cb7
                 )
             note = f"Accepted SVKM format difference: Label wording differs (Gazette='{gz_s}' vs Grade Sheet='{gs_s}')."
             return ("MISMATCH" if strict_literal_mode else "ACCEPTED_DIFF"), note
@@ -3423,7 +2653,6 @@ def _compare_values(
             return ("MISMATCH" if strict_literal_mode else "ACCEPTED_DIFF"), note
         return "MISMATCH", f"Exam Session mismatch: Gazette='{gz_s}' vs Grade Sheet='{gs_s}'."
 
-<<<<<<< HEAD
     if col_name == "Result Declared Date":
         if _is_blank_token(gz_s) and _is_blank_token(gs_s):
             return "MATCH", ""
@@ -3436,8 +2665,6 @@ def _compare_values(
         return "MISMATCH", f"Result Declared Date mismatch: Gazette='{gz_s or 'Blank'}' vs Grade Sheet='{gs_s or 'Blank'}'."
 
     # 5. Course Title (Case-insensitive match, plus punctuation/hyphen-only accepted diff)
-=======
->>>>>>> 2bc53698978d020514d714130945b01649296cb7
     if sub_suffix == "Course Title":
         if gz_s.upper() == gs_s.upper() and gz_s != "":
             return "MATCH", ""
@@ -3446,10 +2673,7 @@ def _compare_values(
             return ("MISMATCH" if strict_literal_mode else "ACCEPTED_DIFF"), note
         return "MISMATCH", f"Course Title mismatch: Gazette='{gz_s}' vs Grade Sheet='{gs_s}'."
 
-<<<<<<< HEAD
     # 6. Result Status / Remark
-=======
->>>>>>> 2bc53698978d020514d714130945b01649296cb7
     if col_name == "Result Status":
         gz_st, gz_dol = _norm_status(gz_s)
         gs_st, gs_dol = _norm_status(gs_s)
@@ -3460,10 +2684,7 @@ def _compare_values(
             return "MATCH", ""
         return "MISMATCH", f"Result Status mismatch: Gazette='{gz_s}' vs Grade Sheet='{gs_s}'."
 
-<<<<<<< HEAD
     # 7. Grade fields
-=======
->>>>>>> 2bc53698978d020514d714130945b01649296cb7
     if sub_suffix == "Grade" or col_name in ("Sem Grade", "Final Grade"):
         if _is_blank_token(gz_s) and _is_blank_token(gs_s):
             return "MATCH", ""
@@ -3476,6 +2697,7 @@ def _compare_values(
             return "MATCH", ""
         return "MISMATCH", f"Grade mismatch: Gazette='{gz_s or 'Blank'}' vs Grade Sheet='{gs_s or 'Blank'}'."
 
+    # 8. Unsuccessful student Aggregate Marks ('--' on Grade Sheet vs 'Obt/Max' on Gazette)
     if col_name in ("Total Marks Obt.", "Max Total Marks"):
         is_unsuccessful = (
             "UNSUCCESSFUL" in gz_result_status.upper()
@@ -3488,6 +2710,7 @@ def _compare_values(
             )
             return ("MISMATCH" if strict_literal_mode else "ACCEPTED_DIFF"), note
 
+    # 9. Numeric / Marks / Credits / Percentage / SGPA / CGPA fields
     gz_num = _parse_numeric_or_special(gz_s)
     gs_num = _parse_numeric_or_special(gs_s)
 
@@ -3566,20 +2789,13 @@ def _populate_unmatched_subjects(out_dict: dict[str, Any], rec: dict[str, Any]) 
 def align_and_verify_cohort(
     cohort: dict[str, Any],
     strict_literal_mode: bool = False,
-<<<<<<< HEAD
     strict_female_slash: bool = True,
-=======
->>>>>>> 2bc53698978d020514d714130945b01649296cb7
     run_internal_audit: bool = True,
 ) -> dict[str, Any]:
     """
     Overlay Reval Gazettes (if any), align Gazette and Grade Sheet records 1-to-1,
-<<<<<<< HEAD
     verify every cell, run non-destructive math & grading-scale audit, and compile
     aligned DataFrames + audit reports + Excel highlight maps.
-=======
-    verify every cell, run non-destructive math audit, and compile aligned DataFrames.
->>>>>>> 2bc53698978d020514d714130945b01649296cb7
     """
     rg_bundle = cohort["rg_bundle"]
     rv_bundles = cohort["rv_bundles"]
@@ -3932,7 +3148,6 @@ def align_and_verify_cohort(
     if not has_reval and not df_report.empty:
         df_report = df_report.drop(columns=["Reval Gazette Value", "Effective Gazette Value"])
 
-<<<<<<< HEAD
     df_math_audit = (
         run_math_invariant_audit(eff_gz_students, gs_students, grading_scale=rg_bundle.get("grading_scale"))
         if run_internal_audit
@@ -3942,13 +3157,6 @@ def align_and_verify_cohort(
         all_warnings,
         columns=["Document Role", "Source File", "Page No", "SAP No", "Student Name", "Warning Type", "Details"],
     )
-=======
-    df_math_audit = run_math_invariant_audit(eff_gz_students, gs_students) if run_internal_audit else pd.DataFrame()
-    df_warnings = pd.DataFrame(
-        all_warnings,
-        columns=["Document Role", "Source File", "Page No", "SAP No", "Student Name", "Warning Type", "Details"],
-    )
->>>>>>> 2bc53698978d020514d714130945b01649296cb7
 
     total_students = len(all_keys)
     total_mismatched_cells = len({(r, c) for r, c in mismatch_cells if c not in NON_COMPARED_COLS})
@@ -3972,11 +3180,7 @@ def align_and_verify_cohort(
         {"Metric": "Students Only in Gazette", "Value": only_gz_count},
         {"Metric": "Students Only in Grade Sheet", "Value": only_gs_count},
         {"Metric": "Total Mismatched Cells", "Value": total_mismatched_cells},
-<<<<<<< HEAD
         {"Metric": "Math / Grading-Scale Anomalies", "Value": len(df_math_audit)},
-=======
-        {"Metric": "Math / Invariant Anomalies", "Value": len(df_math_audit)},
->>>>>>> 2bc53698978d020514d714130945b01649296cb7
         {"Metric": "Parse & Ingestion Warnings", "Value": len(df_warnings)},
         {"Metric": "Accepted SVKM Format Notes (With Comments)", "Value": accepted_diff_count},
         {"Metric": "Verification Match Rate (%)", "Value": f"{match_rate:.2f}%"},
@@ -4352,21 +3556,7 @@ def _style_flat_sheet(writer: pd.ExcelWriter, sheet_name: str, df: pd.DataFrame)
 
 
 def save_verification_excel(result: dict[str, Any]) -> io.BytesIO:
-<<<<<<< HEAD
     """Build the complete formatted Excel verification workbook."""
-=======
-    """
-    Build the complete formatted Excel workbook:
-      1. Result_Gazette_Data  (1-to-1 aligned Result/Reval Gazette)
-      2. Grade_Sheet_Data     (1-to-1 aligned Grade Sheet)
-      3. Verification_Summary (KPIs + field-wise breakdown)
-      4. Verification_Report  (flat discrepancy log)
-      5. Reval_Changes_Log    (when Reval Gazette is uploaded)
-      6. Math_&_Extraction_Audit (arithmetic invariant checks on both PDFs)
-      7. Parse_Warnings       (when any ingestion/duplicate/scan warning occurs)
-      8. Raw reference sheets & Gazette_Course_Scheme
-    """
->>>>>>> 2bc53698978d020514d714130945b01649296cb7
     output = io.BytesIO()
     with pd.ExcelWriter(output, engine="openpyxl") as writer:
         _write_aligned_comparison_sheet(
@@ -4419,11 +3609,7 @@ def save_verification_excel(result: dict[str, Any]) -> io.BytesIO:
 
         df_math = result.get("df_math_audit", pd.DataFrame())
         if df_math.empty:
-<<<<<<< HEAD
             df_math = pd.DataFrame([{"Status": "All arithmetic, F-grade credit/GP, and grading-scale invariant checks passed 100%."}])
-=======
-            df_math = pd.DataFrame([{"Status": "All IA+TH=Total, Grand Total, Percentage, GP*C=CG, and SGPA invariant checks passed."}])
->>>>>>> 2bc53698978d020514d714130945b01649296cb7
         _style_flat_sheet(writer, "Math_&_Extraction_Audit", df_math)
 
         df_warn = result.get("df_warnings", pd.DataFrame())
@@ -4562,28 +3748,10 @@ def _render_aligned_html(
 TOOL_ABOUT_MD = """
 **What this tool does**
 
-<<<<<<< HEAD
 1. **Backward-Compatible Dual Extraction:** Automatically handles both **legacy 9-column CBCS / Consolidated Sem VI PDFs** (via `Modules.Grade_Sheet_to_Excel` & `Modules.Result_Gazette_to_Excel`) and **new 10-column NEP 2020 / NCrF SAP SmartForms PDFs** (auto-deduplicating doubled APAAR IDs, stitching multi-line Programme titles, collapsing spaced percentages, and parsing borderless pipe-delimited Gazettes).
 2. **Accurate Revaluation Overlay:** Applies optional Reval Gazette changes over the Result Gazette, clears stale Percentage/Credits/SGPA/Grade when a student flips to `Unsuccessful`, separates `Reval Gazette (Updated)` from `Reval Gazette (No Change)`, and logs every change in `Reval_Changes_Log`.
 3. **1-to-1 Alignment & Strict Checks:** Aligns students (`SAP No` / `PRN No` / `Roll No`) and subjects (`Subject Code`), cross-checking **Result Declaration Date**, **NCrF Level** (including one-sided omissions), **female `/` prefix**, marks, grades, credits, SGPA, and CGPA.
 4. **Non-Destructive Math & Grading-Scale Audit:** Independently checks `CA+ESE=Total`, `Grand Total`, `Percentage`, `GP×C=CG`, `SGPA`, `F`-grade zero credits/GP, and passing grades against the Gazette's own printed grading scale without altering printed values.
-=======
-1. **Extracts** student records, subjects, marks, grades, credits, SGPA, NCrF Level, and result status from **Result Gazette PDF(s)**, optional **Reval Gazette PDF(s)**, and **Grade Sheet PDF(s)** (supports both **10-column NEP 2020** and **9-column CBCS** SAP SmartForms PDFs).
-2. **Cleans SAP PDF quirks automatically** — deduplicates double-drawn APAAR IDs, stitches multi-line Programme titles, collapses spaced percentages, and parses borderless pipe-delimited Gazette pages.
-3. **Applies Revaluation Updates** (if a Reval Gazette is uploaded) on top of the Result Gazette while tracking pre-reval vs. reval changes in `Reval_Changes_Log`.
-4. **Aligns 1-to-1** every student (`SAP No` / `PRN No` / `Roll No`) and every subject (`Subject Code`) so `Result_Gazette_Data` and `Grade_Sheet_Data` share the exact same rows and columns.
-5. **Highlights Mismatches** on **both** sheets using **Solid Red Fill + Bold Yellow Text** with hover comments showing exact values, and runs a non-destructive math check (`IA+TH=Total`, `Grand Total`, `Percentage`, `GP×C=CG`, `SGPA`).
-
-**Excel Workbook Sheets**
-
-- `Result_Gazette_Data` & `Grade_Sheet_Data`: 1-to-1 aligned extraction sheets with pastel headers, text-formatted IDs, Red/Yellow mismatch highlights, and hover comments.
-- `Verification_Summary`: Match rate, student counts, math audit count, and field-wise discrepancy breakdown.
-- `Verification_Report`: Filterable discrepancy log detailing every mismatch.
-- `Reval_Changes_Log`: *(When Reval Gazette is uploaded)* Pre-Reval vs. Reval vs. Grade Sheet verification table.
-- `Math_&_Extraction_Audit`: Independent arithmetic invariant checks across both PDFs.
-- `Parse_Warnings`: *(When any warning occurs)* Scanned-page, duplicate SAP, or cohort-overlap alerts.
-- `Raw_Gazette_Full`, `Raw_Reval_Full`, `Raw_GradeSheet_Full`, `Gazette_Course_Scheme`: Unaligned reference extractions.
->>>>>>> 2bc53698978d020514d714130945b01649296cb7
 """
 
 
@@ -4595,11 +3763,7 @@ def show() -> None:
     """Main Streamlit view function invoked by app.py router."""
     st.title("🔍 GradeSheet to Gazette Verifier")
     st.caption(
-<<<<<<< HEAD
         "Cross-verify Result Gazette & optional Reval Gazette PDFs 1-to-1 against issued Student Grade Sheets (NEP 2020 & Legacy CBCS) with Red/Yellow mismatch highlighting."
-=======
-        "Cross-verify Result Gazette & optional Reval Gazette PDFs 1-to-1 against issued Student Grade Sheets (NEP 2020 & CBCS) with Red/Yellow mismatch highlighting."
->>>>>>> 2bc53698978d020514d714130945b01649296cb7
     )
 
     with st.expander("ℹ️ User Guide & Workbook Structure", expanded=False):
@@ -4645,11 +3809,7 @@ def show() -> None:
         )
     with opt_c3:
         run_internal_audit = st.checkbox(
-<<<<<<< HEAD
             "Run math & grading-scale invariant audit",
-=======
-            "Run non-destructive math invariant audit (IA+TH, GT, %, GP×C, SGPA)",
->>>>>>> 2bc53698978d020514d714130945b01649296cb7
             value=True,
             key="gs_gz_internal_audit",
         )
@@ -4736,11 +3896,7 @@ def show() -> None:
                 )
             if stt["math_issues"]:
                 st.error(
-<<<<<<< HEAD
                     f"**{stt['math_issues']}** mathematical / grading-scale anomaly(ies) detected. Review the **Math Audit** tab below."
-=======
-                    f"**{stt['math_issues']}** mathematical invariant anomaly(ies) detected. Review the **Math Audit** tab below."
->>>>>>> 2bc53698978d020514d714130945b01649296cb7
                 )
 
             sub_tab_names = [
@@ -4818,11 +3974,7 @@ def show() -> None:
 
             with sub_tabs[tab_ptr]:
                 if res["df_math_audit"].empty:
-<<<<<<< HEAD
                     st.success("All arithmetic, F-grade credit/GP, and grading-scale invariant checks passed 100%.")
-=======
-                    st.success("All mathematical invariant checks (IA+TH=Total, Grand Total, %, GP×C=CG, SGPA) passed 100%.")
->>>>>>> 2bc53698978d020514d714130945b01649296cb7
                 else:
                     st.dataframe(res["df_math_audit"], use_container_width=True)
             tab_ptr += 1
