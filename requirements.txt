@@ -5,6 +5,8 @@ msoffcrypto-tool
 numpy
 python-docx
 networkx
+ortools
+xlrd
 deep_translator
 requests
 msal
