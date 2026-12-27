@@ -2911,7 +2911,6 @@ Every uploaded row is accounted for (**Included Rows + Excluded Rows = Total Upl
 ---
 ### 7. Quick Tips
 * **Common-module colors in crowded cells:** If two different common modules share the exact same program cell (same date/time/program), Excel can show only one background color (the longer paper's color). All common modules remain properly colored on the main sheet.
-* **Installation note (for Streamlit Cloud / GitHub):** Make sure `ortools` is included in `requirements.txt` alongside `streamlit`, `pandas`, `openpyxl`, `networkx`, and `xlrd` to enable the primary smart solver. (If `ortools` is missing or a large file hits the 20-second budget, the app automatically falls back to NetworkX.)
             """
         )
 
