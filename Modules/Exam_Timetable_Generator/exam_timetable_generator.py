@@ -1,8 +1,10 @@
 import datetime
 import io
 import math
+import os
 import random
 import re
+import sys
 import time
 from difflib import SequenceMatcher
 
@@ -10,12 +12,53 @@ import networkx as nx
 import pandas as pd
 import streamlit as st
 
+# Ensure ExamAutomationSuite project root is importable when run standalone or via app.py
+_THIS_DIR = os.path.dirname(os.path.abspath(__file__))
+_SUITE_ROOT = os.path.dirname(os.path.dirname(_THIS_DIR))
+if _SUITE_ROOT not in sys.path and os.path.isdir(os.path.join(_SUITE_ROOT, "Modules")):
+    sys.path.insert(0, _SUITE_ROOT)
+
 try:
     from ortools.sat.python import cp_model
     HAS_ORTOOLS = True
 except ImportError:
     cp_model = None
     HAS_ORTOOLS = False
+
+# Connect to ExamAutomationSuite's existing Firebase Cloud Firestore / SQLite persistence layer
+try:
+    from Modules.Auth.db import (
+        format_ist_full as _suite_format_ist_full,
+        get_backend as _suite_get_backend,
+        get_backend_name as _suite_get_backend_name,
+        is_cloud_persistent as _suite_is_cloud_persistent,
+        utc_now_iso as _suite_utc_now_iso,
+    )
+    from Modules.Auth.auth import get_current_user as _suite_get_current_user
+    HAS_SUITE_DB = True
+except Exception:
+    try:
+        from Auth.db import (
+            format_ist_full as _suite_format_ist_full,
+            get_backend as _suite_get_backend,
+            get_backend_name as _suite_get_backend_name,
+            is_cloud_persistent as _suite_is_cloud_persistent,
+            utc_now_iso as _suite_utc_now_iso,
+        )
+        from Auth.auth import get_current_user as _suite_get_current_user
+        HAS_SUITE_DB = True
+    except Exception:
+        _suite_format_ist_full = None
+        _suite_get_backend = None
+        _suite_get_backend_name = None
+        _suite_is_cloud_persistent = None
+        _suite_utc_now_iso = None
+        _suite_get_current_user = None
+        HAS_SUITE_DB = False
+
+# Single-document settings key in app_settings (1 read / 1 write on Firebase Free Spark Plan)
+COMMON_MAPPINGS_SETTING_KEY = "timetable_common_module_mappings"
+DEFAULT_FUZZY_PCT = 85
 
 # Priority Mode constants for the UI dropdown and solver
 PRIORITY_STUDENTS = "High Student Count First"
@@ -82,7 +125,7 @@ _COLLEGE_SHORT_NAME_MAP = {
 # Preferred left-to-right ordering of college-specific sheets
 _COLLEGE_SHEET_ORDER = ["NMC", "MBC", "UPG"]
 
-# Shared Timetable layout dimensions (identical across combined and college-wise sheets)
+# Shared Timetable layout dimensions (identical across Combined_TimeTable and college-wise sheets)
 TIMETABLE_DATE_COL_WIDTH = 16
 TIMETABLE_TIME_COL_WIDTH = 25
 TIMETABLE_PROG_COL_WIDTH = 32
@@ -148,45 +191,221 @@ def normalize_credit_key(val) -> str:
     return clean_text(val).upper()
 
 
+def compact_alnum_key(s: str) -> str:
+    """Normalises text by ignoring case, all special characters, brackets (keeping words
+    inside brackets), and all spaces — while preserving Roman numerals for exact manual lookup."""
+    raw_clean = clean_text(s).upper()
+    if not raw_clean:
+        return ""
+    t = raw_clean.replace("&", " AND ")
+    t = re.sub(r"[^A-Z0-9\s]", " ", t)
+    return re.sub(r"\s+", "", t)
+
+
 def canonical_subject(s: str) -> str:
     """Normalises module descriptions for common-module matching:
-    - Uppercases and removes invisible/extra whitespace
+    - Ignores case (UPPER / lower / Sentence)
     - Converts '&' to 'AND'
-    - Strips special characters/punctuation (hyphens, slashes, commas, etc.)
-    - Removes language qualifier phrases ('IN ENGLISH', 'ENGLISH')
-    - Trims trailing Roman numerals I, II, III
+    - Ignores all special characters & brackets while keeping the words inside brackets
+      (e.g. 'Taxation (Direct)' -> 'TAXATIONDIRECT')
+    - Removes language qualifier phrases ('IN ENGLISH', 'ENGLISH') on word boundaries
+    - Trims trailing Roman numerals I, II, III on word boundaries
+    - Removes ALL spaces so 'GST-I', 'GST - I', 'GST(I)', 'g.s.t. i' all match identically
     """
     raw_clean = clean_text(s).upper()
     if not raw_clean:
         return ""
 
     t = raw_clean.replace("&", " AND ")
+    # Replace brackets and all non-alphanumeric characters with spaces (preserving inner words)
     t = re.sub(r"[^A-Z0-9\s]", " ", t)
     t = re.sub(r"\s+", " ", t).strip()
-    no_punct_fallback = t
+    no_punct_fallback = re.sub(r"\s+", "", t)
 
-    # Remove specific language qualifiers on word boundaries
+    # Remove language qualifiers on word boundaries before stripping spaces
     t = re.sub(r"\bIN ENGLISH\b", " ", t)
     t = re.sub(r"\bENGLISH\b", " ", t)
     t = re.sub(r"\s+", " ", t).strip()
 
-    # Trim trailing Roman numerals (I, II, III)
+    # Trim trailing Roman numerals (I, II, III) on word boundaries before stripping spaces
     while t.endswith(" I") or t.endswith(" II") or t.endswith(" III"):
         t = t.rsplit(" ", 1)[0].strip()
 
-    return t if t else no_punct_fallback
+    compact = re.sub(r"\s+", "", t)
+    return compact if compact else no_punct_fallback
 
 
 def symmetric_similarity(a: str, b: str) -> float:
-    """Symmetric SequenceMatcher similarity to avoid order-dependent false positives
-    (e.g. 'HINDI BHASHA PARICHAY' vs 'SANSKRIT BHASHA PARICHAY' = 0.7556 instead of 0.8000)."""
+    """Symmetric SequenceMatcher similarity to avoid order-dependent false positives."""
     return min(SequenceMatcher(None, a, b).ratio(), SequenceMatcher(None, b, a).ratio())
 
+
+# ===================== FIREBASE / SQLITE PERSISTENCE FOR MANUAL MAPPINGS =====================
+
+def _sanitize_mapping_records(records) -> list:
+    """Cleans and deduplicates manual common-module mapping records (2 columns only)."""
+    cleaned = []
+    seen_order = []
+    by_key = {}
+
+    if not records:
+        return []
+
+    for rec in records:
+        if not isinstance(rec, dict):
+            continue
+        desc = clean_text(
+            rec.get("module_description", rec.get("Module Description (as in file)", ""))
+        )
+        grp = clean_text(
+            rec.get("common_group_name", rec.get("Common Group Name", ""))
+        )
+        if not desc or desc.lower() == "nan" or not grp or grp.lower() == "nan":
+            continue
+        dedup_key = compact_alnum_key(desc) or desc.upper()
+        if dedup_key not in by_key:
+            seen_order.append(dedup_key)
+        by_key[dedup_key] = {
+            "module_description": desc,
+            "common_group_name": grp,
+        }
+
+    for k in seen_order:
+        cleaned.append(by_key[k])
+    return cleaned
+
+
+@st.cache_data(ttl=60, show_spinner=False)
+def _load_saved_common_mappings_cached() -> dict:
+    """Loads saved manual common-module mappings from ExamAutomationSuite's storage backend
+    (Firebase Cloud Firestore on Streamlit Cloud, or local SQLite fallback).
+    Cached for 60s to keep Firebase Spark Plan reads minimal (1 doc read per refresh)."""
+    if not HAS_SUITE_DB or _suite_get_backend is None:
+        return {
+            "mappings": [],
+            "updated_by": "",
+            "updated_by_name": "",
+            "updated_at": "",
+            "backend_name": "Session-only (Standalone)",
+            "is_cloud": False,
+            "available": False,
+        }
+    try:
+        backend = _suite_get_backend()
+        data = backend.get_setting(COMMON_MAPPINGS_SETTING_KEY) or {}
+        return {
+            "mappings": _sanitize_mapping_records(data.get("mappings", [])),
+            "updated_by": clean_text(data.get("updated_by", "")),
+            "updated_by_name": clean_text(data.get("updated_by_name", "")),
+            "updated_at": clean_text(data.get("updated_at", "")),
+            "backend_name": _suite_get_backend_name() if _suite_get_backend_name else "Database",
+            "is_cloud": bool(_suite_is_cloud_persistent()) if _suite_is_cloud_persistent else False,
+            "available": True,
+        }
+    except Exception as exc:
+        return {
+            "mappings": [],
+            "updated_by": "",
+            "updated_by_name": "",
+            "updated_at": "",
+            "backend_name": f"Unavailable ({exc})",
+            "is_cloud": False,
+            "available": False,
+        }
+
+
+def clear_common_mappings_cache() -> None:
+    try:
+        _load_saved_common_mappings_cached.clear()
+    except Exception:
+        pass
+
+
+def load_saved_common_mappings() -> dict:
+    """Returns dict with keys: mappings (list of dicts), updated_by, updated_by_name,
+    updated_at, backend_name, is_cloud, available."""
+    return _load_saved_common_mappings_cached()
+
+
+def save_common_module_mappings(records: list, updated_by: str = "", updated_by_name: str = ""):
+    """Persists the complete list of 2-column manual common-module mappings to the
+    app_settings single document in Firebase Cloud Firestore (or SQLite fallback).
+    Returns (success: bool, message: str, saved_records: list)."""
+    cleaned = _sanitize_mapping_records(records)
+    if not HAS_SUITE_DB or _suite_get_backend is None:
+        return False, "Persistent database backend is not available in standalone mode.", cleaned
+
+    try:
+        backend = _suite_get_backend()
+        now_iso = _suite_utc_now_iso() if _suite_utc_now_iso else datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds")
+        payload = {
+            "mappings": cleaned,
+            "updated_by": clean_text(updated_by),
+            "updated_by_name": clean_text(updated_by_name),
+            "updated_at": now_iso,
+        }
+        backend.set_setting(COMMON_MAPPINGS_SETTING_KEY, payload)
+        clear_common_mappings_cache()
+        bname = _suite_get_backend_name() if _suite_get_backend_name else "Database"
+        return True, f"Saved {len(cleaned)} mapping(s) to {bname}.", cleaned
+    except Exception as exc:
+        return False, f"Failed to save mappings: {exc}", cleaned
+
+
+def _mappings_list_to_editor_df(records: list) -> pd.DataFrame:
+    """Converts saved mapping records into the 2-column DataFrame for st.data_editor."""
+    if not records:
+        return pd.DataFrame(
+            {
+                "Module Description (as in file)": pd.Series([], dtype="object"),
+                "Common Group Name": pd.Series([], dtype="object"),
+            }
+        )
+    return pd.DataFrame(
+        {
+            "Module Description (as in file)": [str(r.get("module_description", "")) for r in records],
+            "Common Group Name": [str(r.get("common_group_name", "")) for r in records],
+        }
+    )
+
+
+def _editor_df_to_records_and_map(mapping_df: pd.DataFrame):
+    """Extracts sanitized 2-column records list and {desc: group} dict from st.data_editor."""
+    if mapping_df is None or mapping_df.empty:
+        return [], {}
+    raw_records = []
+    for _, m_row in mapping_df.iterrows():
+        raw_records.append({
+            "module_description": m_row.get("Module Description (as in file)", ""),
+            "common_group_name": m_row.get("Common Group Name", ""),
+        })
+    cleaned = _sanitize_mapping_records(raw_records)
+    manual_map = {r["module_description"]: r["common_group_name"] for r in cleaned}
+    return cleaned, manual_map
+
+
+def _get_logged_in_user_identity():
+    """Returns (email, display_name) for the active ExamAutomationSuite user."""
+    if HAS_SUITE_DB and _suite_get_current_user is not None:
+        try:
+            u = _suite_get_current_user() or {}
+            email = clean_text(u.get("email", ""))
+            name = clean_text(u.get("name", "")) or email
+            return email, name
+        except Exception:
+            pass
+    email = clean_text(st.session_state.get("user_email", ""))
+    name = clean_text(st.session_state.get("user_name", "")) or email
+    return email, name
+
+
+# ===================== FUZZY CLUSTERING =====================
 
 def cluster_canonical_subjects_by_bucket(
     bucket_to_canons: dict,
     threshold: float,
     bucket_canon_students: dict = None,
+    bucket_canon_label: dict = None,
 ):
     """Clusters similar canonical subject names strictly inside each
     (Current Session, normalized Credit, normalized Exam Duration) bucket.
@@ -199,6 +418,7 @@ def cluster_canonical_subjects_by_bucket(
     where `mapping` maps (bucket, canon_sub) -> representative canon_sub.
     """
     bucket_canon_students = bucket_canon_students or {}
+    bucket_canon_label = bucket_canon_label or {}
     mapping = {}
     auto_merges = []
     blocked_merges = []
@@ -236,8 +456,8 @@ def cluster_canonical_subjects_by_bucket(
                         "Session": sem_val,
                         "Credit": cred_key,
                         "Exam Duration": dur_fmt,
-                        "Subject 1": rep,
-                        "Subject 2": subj,
+                        "Subject 1": bucket_canon_label.get((bucket, rep), rep),
+                        "Subject 2": bucket_canon_label.get((bucket, subj), subj),
                         "Similarity %": round(ratio * 100, 1),
                         "Shared Students": len(shared_studs),
                         "Sample Student ID(s)": ", ".join(sorted(shared_studs)[:3]),
@@ -1066,7 +1286,7 @@ def generate_timetable(
     is_reexam: bool,
     start_date: datetime.date,
     start_time_str: str,
-    fuzzy_threshold: float = 0.80,
+    fuzzy_threshold: float = 0.85,
     manual_module_map: dict = None,
     excluded_dates=None,
     priority_mode: str = PRIORITY_STUDENTS,
@@ -1078,7 +1298,8 @@ def generate_timetable(
 
     Common-module rule (applies to exact, fuzzy, AND manual matching):
       1. Exact match on (Current Session, normalized Credit, normalized Exam Duration)
-      2. Matching normalized subject name (ignoring special characters & Module Codes)
+      2. Matching normalized subject name — ignoring case, spaces, special characters,
+         brackets (keeping words inside brackets), and Module Codes
       3. Never merges two modules that share an enrolled student (prevents clashes)
       4. Counts & color-highlights as 'Common' ONLY when spanning 2+ programs or colleges
     """
@@ -1162,19 +1383,42 @@ def generate_timetable(
         )
         return pd.DataFrame(), {}, {}, pd.DataFrame(), excluded_out
 
-    manual_map_clean = {}
+    # Build space/bracket/special-char/case-insensitive manual lookup tables
+    manual_exact_compact = {}  # compact_alnum_key(desc) -> display_group_name
+    manual_canon_fallback = {}  # canonical_subject(desc) -> display_group_name
+    manual_group_display = {}   # canonical_subject(group_name) -> display_group_name
     if manual_module_map:
         for k, v in manual_module_map.items():
-            k_clean = clean_text(k).upper()
+            k_clean = clean_text(k)
             v_clean = clean_text(v)
-            if k_clean and v_clean:
-                manual_map_clean[k_clean] = v_clean
+            if not k_clean or not v_clean:
+                continue
+            ck = compact_alnum_key(k_clean)
+            cn = canonical_subject(k_clean)
+            g_canon = canonical_subject(v_clean)
+            if ck:
+                manual_exact_compact[ck] = v_clean
+            if cn:
+                manual_canon_fallback[cn] = v_clean
+            if g_canon:
+                manual_group_display.setdefault(g_canon, v_clean)
+
+    def lookup_manual_group(subject_text: str):
+        """Matches manual entries ignoring case, spaces, special characters, and brackets."""
+        ck = compact_alnum_key(subject_text)
+        if ck and ck in manual_exact_compact:
+            return manual_exact_compact[ck]
+        cn = canonical_subject(subject_text)
+        if cn and cn in manual_canon_fallback:
+            return manual_canon_fallback[cn]
+        return None
 
     # Step 1: Collect canonical names & student sets scoped inside (Session, Credit, Duration) buckets
     bucket_to_canons = {}
     bucket_canon_students = {}
-    manual_group_buckets = {}      # manual_group_canon -> set of (sem, cred_key, dur_fmt, raw_desc)
-    manual_bucket_students = {}    # (manual_group_canon, bucket) -> {raw_desc_upper: set(studs)}
+    bucket_canon_label = {}
+    manual_group_buckets = {}
+    manual_bucket_students = {}
 
     for _, row in work_df.iterrows():
         subject_raw = clean_text(row[c_sub])
@@ -1189,27 +1433,32 @@ def generate_timetable(
         credit_key = normalize_credit_key(credit_clean)
         bucket = (sem, credit_key, dur_fmt)
 
-        raw_upper = subject_raw.upper()
-        if raw_upper in manual_map_clean:
-            grp_canon = canonical_subject(manual_map_clean[raw_upper])
-            manual_group_buckets.setdefault(grp_canon, set()).add((sem, credit_key or "Blank", dur_fmt, subject_raw))
-            manual_bucket_students.setdefault((grp_canon, bucket), {}).setdefault(raw_upper, set()).add(stud_val)
-            # Still exclude manually mapped items from fuzzy auto-clustering so manual overrides stay exact
+        man_grp_raw = lookup_manual_group(subject_raw)
+        if man_grp_raw is not None:
+            grp_canon = canonical_subject(man_grp_raw)
+            grp_disp = manual_group_display.get(grp_canon, man_grp_raw)
+            manual_group_buckets.setdefault((grp_canon, grp_disp), set()).add(
+                (sem, credit_key or "Blank", dur_fmt, subject_raw)
+            )
+            manual_bucket_students.setdefault((grp_canon, grp_disp, bucket), {}).setdefault(
+                subject_raw.upper(), set()
+            ).add(stud_val)
             continue
 
         if credit_key:
             base_canon = canonical_subject(subject_raw)
             bucket_to_canons.setdefault(bucket, set()).add(base_canon)
             bucket_canon_students.setdefault((bucket, base_canon), set()).add(stud_val)
+            bucket_canon_label.setdefault((bucket, base_canon), subject_raw)
 
-    # Detect manual mappings whose entries have mismatched Session / Credit / Duration (kept separate!)
+    # Detect manual mappings whose entries differ in Session / Credit / Duration (kept separate!)
     manual_mapping_mismatches = []
-    for grp_canon, entries in sorted(manual_group_buckets.items()):
+    for (grp_canon, grp_disp), entries in sorted(manual_group_buckets.items()):
         distinct_scds = {(s, cr, d) for s, cr, d, _ in entries}
         if len(distinct_scds) > 1:
             for s, cr, d, raw_d in sorted(entries):
                 manual_mapping_mismatches.append({
-                    "Common Group Name": grp_canon,
+                    "Common Group Name": grp_disp,
                     "Module Description": raw_d,
                     "Session": s,
                     "Credit": cr,
@@ -1219,14 +1468,14 @@ def generate_timetable(
 
     # Detect manual mappings that merge two different raw modules taken by the SAME student
     manual_clash_warnings = []
-    for (grp_canon, bucket), raw_to_studs in sorted(manual_bucket_students.items()):
+    for (grp_canon, grp_disp, bucket), raw_to_studs in sorted(manual_bucket_students.items()):
         raws = sorted(raw_to_studs.keys())
         for i in range(len(raws)):
             for j in range(i + 1, len(raws)):
                 ov = raw_to_studs[raws[i]] & raw_to_studs[raws[j]]
                 if ov:
                     manual_clash_warnings.append({
-                        "Common Group Name": grp_canon,
+                        "Common Group Name": grp_disp,
                         "Session": bucket[0],
                         "Credit": bucket[1] or "Blank",
                         "Exam Duration": bucket[2],
@@ -1237,18 +1486,23 @@ def generate_timetable(
 
     # Step 2: Fuzzy-cluster canonical names strictly within each (Session, Credit, Duration) bucket
     fuzzy_bucket_map, auto_fuzzy_merges, blocked_fuzzy_merges = cluster_canonical_subjects_by_bucket(
-        bucket_to_canons, fuzzy_threshold, bucket_canon_students
+        bucket_to_canons, fuzzy_threshold, bucket_canon_students, bucket_canon_label
     )
 
     def resolve_node_key(subject_text: str, sem: str, credit_key: str, dur_fmt: str,
                          college: str, prog_abbr: str, mod_abbr: str):
-        raw_upper = clean_text(subject_text).upper()
         # Blank credit rows never auto-merge with other blank-credit programs/codes
         if not credit_key:
-            return (f"{_BLANK_CREDIT_NODE_PREFIX}|{college}|{prog_abbr}|{mod_abbr}|{raw_upper}", sem, "", dur_fmt)
+            return (
+                f"{_BLANK_CREDIT_NODE_PREFIX}|{college}|{prog_abbr}|{mod_abbr}|{compact_alnum_key(subject_text)}",
+                sem,
+                "",
+                dur_fmt,
+            )
         bucket = (sem, credit_key, dur_fmt)
-        if raw_upper in manual_map_clean:
-            eff = canonical_subject(manual_map_clean[raw_upper])
+        man_grp_raw = lookup_manual_group(subject_text)
+        if man_grp_raw is not None:
+            eff = canonical_subject(man_grp_raw)
         else:
             base_c = canonical_subject(subject_text)
             eff = fuzzy_bucket_map.get((bucket, base_c), base_c)
@@ -1337,9 +1591,8 @@ def generate_timetable(
 
     day_date_map = map_colors_to_dates(color_assignment, start_date, excluded_dates=excluded_dates)
 
-    # Step 6: Build main schedule DataFrame (split by Academic Year)
+    # Step 6: Build main schedule DataFrame (split by Academic Year; ascending duration per day)
     output_rows = []
-    out_node_keys = []
     for row_key, stud_set in row_students.items():
         college, p_abbr, prog_val, sem_val, ay_val, m_abbr, sub_val, cred_key, dur_fmt, nk = row_key
         assigned_slot = color_assignment.get(nk, 1)
@@ -1379,7 +1632,7 @@ def generate_timetable(
     out_full = (
         out_full.sort_values(
             ["Exam Date", "_time_sort", "_dur_sort", "School Name", "Program Abbreviation", "Module Abbreviation", "Current Academic Year"],
-            ascending=[True, True, False, True, True, True, True],
+            ascending=[True, True, True, True, True, True, True],
         )
         .drop(columns=["_time_sort", "_dur_sort"])
         .reset_index(drop=True)
@@ -1412,8 +1665,11 @@ def generate_timetable(
             )
             common_module_color_map[ck] = chosen_hex
 
+        raw_names = sorted(set(group_df["Module Description"].astype(str)))
+        group_label = manual_group_display.get(nk[0], raw_names[0] if raw_names else nk[0])
+
         common_group_summary.append({
-            "Group": nk[0],
+            "Group": group_label,
             "Session": nk[1],
             "Credit": nk[2] or "Blank",
             "Exam Duration": nk[3],
@@ -1421,13 +1677,13 @@ def generate_timetable(
             "Time": group_df["Time"].iloc[0],
             "Programs": ", ".join(sorted(set(group_df["Program Abbreviation"].astype(str)))),
             "Module Codes": ", ".join(sorted(set(group_df["Module Abbreviation"].astype(str)))),
-            "Module Names": " | ".join(sorted(set(group_df["Module Description"].astype(str)))),
+            "Module Names": " | ".join(raw_names),
             "Students": int(group_df["Students"].sum()),
         })
 
     out_df = out_full[target_columns].copy()
 
-    # Step 8: Enrich auto_fuzzy_merges & blocked_fuzzy_merges with Program Codes / Module Names for UI clarity
+    # Step 8: Enrich auto_fuzzy_merges for UI clarity
     if auto_fuzzy_merges:
         enriched_auto = []
         for rec in auto_fuzzy_merges:
@@ -1451,11 +1707,11 @@ def generate_timetable(
     else:
         auto_fuzzy_df = pd.DataFrame()
 
-    # Step 9: Build reconciled Included Data & Excluded Data audit tables
+    # Step 9: Build reconciled Included Data & Excluded Data audit tables (ascending duration per day)
     included_mask = raw_source_df["_orig_idx"].isin(orig_idx_to_node.keys())
     included_raw_df = raw_source_df[included_mask].copy()
 
-    sched_dates, sched_times, sched_days, sched_durs = [], [], [], []
+    sched_dates, sched_times, sched_days, sched_durs, sched_dur_secs = [], [], [], [], []
     for o_idx in included_raw_df["_orig_idx"]:
         nk, dur_sec = orig_idx_to_node[int(o_idx)]
         slot = color_assignment.get(nk, 1)
@@ -1463,6 +1719,7 @@ def generate_timetable(
         sched_times.append(format_time_range(start_time_str, dur_sec))
         sched_days.append(f"Day {slot}")
         sched_durs.append(format_duration(dur_sec))
+        sched_dur_secs.append(dur_sec)
 
     included_raw_df = included_raw_df.drop(columns=["_orig_idx"]).reset_index(drop=True)
     included_raw_df["Scheduled Exam Date"] = sched_dates
@@ -1475,13 +1732,14 @@ def generate_timetable(
     raw_c_stud = _find_column(included_raw_df.columns, ["studentnumber"])
 
     included_raw_df["_time_sort"] = included_raw_df["Scheduled Exam Time"].apply(_time_start_sort_key)
-    sort_cols = ["Scheduled Exam Date", "_time_sort"]
+    included_raw_df["_dur_sort"] = sched_dur_secs
+    sort_cols = ["Scheduled Exam Date", "_time_sort", "_dur_sort"]
     for c_cand in [raw_c_prog, raw_c_mod, raw_c_stud]:
         if c_cand and c_cand in included_raw_df.columns and c_cand not in sort_cols:
             sort_cols.append(c_cand)
     included_raw_df = (
         included_raw_df.sort_values(sort_cols, ascending=True, kind="stable")
-        .drop(columns=["_time_sort"])
+        .drop(columns=["_time_sort", "_dur_sort"])
         .reset_index(drop=True)
     )
 
@@ -1551,7 +1809,7 @@ def generate_timetable(
     return out_df, common_module_color_map, solver_info, included_raw_df, excluded_out_df
 
 
-# ===================== TIMETABLE SHEETS (COMBINED + COLLEGE-WISE) =====================
+# ===================== TIMETABLE SHEETS (Combined_TimeTable + COLLEGE-WISE) =====================
 
 def _populate_timetable_worksheet(
     ws,
@@ -1563,8 +1821,8 @@ def _populate_timetable_worksheet(
     show_student_count: bool = True,
 ):
     """Populates a Timetable worksheet with uniform widths, wrapped text, auto-sized row
-    heights, year-separated counts, exact 4-tuple common-module colors, thick borders
-    between colleges/days, and landscape print setup."""
+    heights, year-separated counts, exact 4-tuple common-module colors, ascending duration
+    rows per day, thick borders between colleges/days, and landscape print setup."""
     from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
     from openpyxl.utils import get_column_letter
 
@@ -1594,12 +1852,13 @@ def _populate_timetable_worksheet(
             seen_cols.add(key)
             col_keys.append(key)
 
+    # Sort each day's rows by Start Time ASC, then Exam Duration ASC (shorter papers first)
     row_df = df_subset[["Exam Date", "Time", "Exam Duration"]].copy()
-    row_df["_dur_sort"] = row_df["Exam Duration"].apply(parse_duration_to_seconds)
     row_df["_time_sort"] = row_df["Time"].apply(_time_start_sort_key)
+    row_df["_dur_sort"] = row_df["Exam Duration"].apply(parse_duration_to_seconds)
     row_df = row_df.sort_values(
-        ["Exam Date", "_dur_sort", "_time_sort"],
-        ascending=[True, False, True],
+        ["Exam Date", "_time_sort", "_dur_sort"],
+        ascending=[True, True, True],
     )
     row_keys = []
     seen_rows = set()
@@ -1609,7 +1868,7 @@ def _populate_timetable_worksheet(
             seen_rows.add(key)
             row_keys.append(key)
 
-    # Key cell entries by (mod_desc, credit_key, dur_fmt) so same-name different-credit papers stay distinct
+    # Key cell entries by (mod_desc, session, credit_key, dur_fmt) so same-name different-credit papers stay distinct
     cell_map = {}
     for _, r in df_subset.iterrows():
         session_str = clean_text(r["Current Session"])
@@ -1730,7 +1989,7 @@ def _populate_timetable_worksheet(
             mods = cell_map.get((exam_date, time_val, school, session, prog_abbr, prog_name), {})
 
             if mods:
-                sorted_mods = sorted(mods.values(), key=lambda info: (-info["dur"], info["desc"].upper()))
+                sorted_mods = sorted(mods.values(), key=lambda info: (info["dur"], info["desc"].upper()))
                 blocks = []
                 for info in sorted_mods:
                     display_desc = info["desc"].upper()
@@ -1874,9 +2133,9 @@ def build_timetable_sheets(
     show_academic_years: bool = True,
     show_student_count: bool = True,
 ):
-    """Creates combined 'Timetable' plus college-wise 'Timetable (<CODE>)' sheets
+    """Creates 'Combined_TimeTable' plus college-wise 'Timetable (<CODE>)' sheets
     (hiding dates/time slots where a college has no exam)."""
-    ws_all = workbook.create_sheet("Timetable")
+    ws_all = workbook.create_sheet("Combined_TimeTable")
     _populate_timetable_worksheet(
         ws_all, result_df, common_module_color_map,
         exam_type=exam_type, exam_start_date=exam_start_date,
@@ -1916,6 +2175,7 @@ def build_analysis_sheet(workbook, result_df: pd.DataFrame):
         Row 1: School Name (merged across college block)
         Row 2: Session (plus 'All Sessions Total' when a college has 2+ sessions)
         Row 3: 'Modules (Rows)' | 'Total Students'
+    Rows per exam date are sorted in ascending duration order (matching Combined_TimeTable).
     Each Modules cell shows '<Unique Module Codes> (<Total Exam Rows>)', plus a bold
     Grand Total summary row at the bottom."""
     from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
@@ -1964,10 +2224,11 @@ def build_analysis_sheet(workbook, result_df: pd.DataFrame):
         if len(sessions) > 1:
             col_groups.append(("total", sch, None))
 
+    # Ascending duration per exam date (matches Combined_TimeTable)
     row_df = result_df[["Exam Date", "Time", "Exam Duration"]].copy()
-    row_df["_dur_sort"] = row_df["Exam Duration"].apply(parse_duration_to_seconds)
     row_df["_time_sort"] = row_df["Time"].apply(_time_start_sort_key)
-    row_df = row_df.sort_values(["Exam Date", "_dur_sort", "_time_sort"], ascending=[True, False, True])
+    row_df["_dur_sort"] = row_df["Exam Duration"].apply(parse_duration_to_seconds)
+    row_df = row_df.sort_values(["Exam Date", "_time_sort", "_dur_sort"], ascending=[True, True, True])
     row_keys = []
     seen_rows = set()
     for _, r in row_df.iterrows():
@@ -2152,7 +2413,7 @@ def build_analysis_sheet(workbook, result_df: pd.DataFrame):
 def build_osm_tt_format_sheet(workbook, result_df: pd.DataFrame):
     """Adds one 'OSM TT (<CODE>)' worksheet per college — one row per Academic Year
     (matching the main sheet row-for-row), sorted by Exam Date -> Exam Time ->
-    Duration (desc) -> Prog. Code -> Module code -> Acad. Year."""
+    Duration (ASC, shorter first) -> Prog. Code -> Module code -> Acad. Year."""
     from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
 
     if result_df is None or result_df.empty:
@@ -2199,7 +2460,7 @@ def build_osm_tt_format_sheet(workbook, result_df: pd.DataFrame):
             df[df["_College Short"] == college_code]
             .sort_values(
                 ["Exam Date", "_time_sort", "_dur_sort", "Program Abbreviation", "Module Abbreviation", "Current Academic Year"],
-                ascending=[True, True, False, True, True, True],
+                ascending=[True, True, True, True, True, True],
                 kind="stable",
             )
             .reset_index(drop=True)
@@ -2432,7 +2693,10 @@ def export_timetable_workbook_bytes(
 # ===================== STREAMLIT USER INTERFACE =====================
 
 def main():
-    st.set_page_config(page_title="Exam Timetable Generator", layout="wide", page_icon="📅")
+    try:
+        st.set_page_config(page_title="Exam Timetable Generator", layout="wide", page_icon="📅")
+    except Exception:
+        pass
 
     st.title("📅 Exam Timetable Generator")
     st.divider()
@@ -2508,13 +2772,13 @@ def main():
                         "Treat Module Descriptions as common when similarity is at least:",
                         min_value=50,
                         max_value=100,
-                        value=80,
+                        value=DEFAULT_FUZZY_PCT,
                         step=1,
                         format="%d%%",
                         help=(
-                            "Default is 80%. Matches names ONLY among modules with the EXACT SAME "
-                            "Semester (Session), Credit, and Exam Duration (ignoring special characters "
-                            "and Module Codes). Raise to 90–100% if unrelated subjects get grouped. "
+                            "Default is 85%. Matches names ONLY among modules with the EXACT SAME "
+                            "Semester (Session), Credit, and Exam Duration — ignoring case, spaces, "
+                            "special characters, brackets (keeping words inside), and Module Codes. "
                             "Two modules sharing even one student are NEVER merged together."
                         ),
                         key="fuzzy_threshold_pct",
@@ -2578,44 +2842,102 @@ def main():
                         key="show_student_count_chk",
                     )
 
+                # --- Persistent Manual Common Module Mapping (Firebase Cloud Firestore / SQLite) ---
                 st.markdown("**Manual Common Module Mapping**")
+                saved_meta = load_saved_common_mappings()
+
+                if "cmm_editor_version" not in st.session_state:
+                    st.session_state["cmm_editor_version"] = 0
+                if "cmm_base_df" not in st.session_state:
+                    st.session_state["cmm_base_df"] = _mappings_list_to_editor_df(saved_meta["mappings"])
+
+                status_bits = [f"Storage: **{saved_meta['backend_name']}**"]
+                status_bits.append(f"**{len(saved_meta['mappings'])}** saved mapping(s)")
+                if saved_meta.get("updated_at"):
+                    who = saved_meta.get("updated_by_name") or saved_meta.get("updated_by") or "Unknown"
+                    when = (
+                        _suite_format_ist_full(saved_meta["updated_at"])
+                        if _suite_format_ist_full is not None
+                        else saved_meta["updated_at"]
+                    )
+                    status_bits.append(f"Last saved by {who} on {when}")
+
                 st.caption(
-                    "If common modules have very different names across programs/colleges, give them the exact "
-                    "same Common Group Name below. They are scheduled together ONLY when Semester, Credit, "
-                    "and Exam Duration are exact matches."
+                    "Map common modules with different names (e.g. 'GST-I' and 'Indirect Tax-I') to the same "
+                    "Common Group Name. Matching ignores case, spaces, special characters, and brackets, and "
+                    "strictly enforces exact Semester, Credit, and Exam Duration.  \n"
+                    + " · ".join(status_bits)
                 )
-                empty_mapping_df = pd.DataFrame(
-                    {
-                        "Module Description (as in file)": pd.Series([], dtype="object"),
-                        "Common Group Name": pd.Series([], dtype="object"),
-                    }
-                )
+
+                flash = st.session_state.pop("cmm_flash_msg", None)
+                if flash:
+                    f_ok, f_text = flash
+                    if f_ok:
+                        st.success(f_text)
+                    else:
+                        st.error(f_text)
+
+                editor_key = f"common_module_mapping_editor_v{st.session_state['cmm_editor_version']}"
                 mapping_df = st.data_editor(
-                    empty_mapping_df,
+                    st.session_state["cmm_base_df"],
                     num_rows="dynamic",
                     use_container_width=True,
                     column_config={
                         "Module Description (as in file)": st.column_config.TextColumn(
                             "Module Description (as in file)",
-                            help="Exact Module Description text as it appears in the uploaded file.",
+                            help="Module name (case, spaces, special characters, and brackets are ignored during matching).",
                             width="large",
                         ),
                         "Common Group Name": st.column_config.TextColumn(
                             "Common Group Name",
-                            help="Shared label — matched only among rows with exact same Session, Credit & Exam Duration.",
+                            help="Shared group label — paired ONLY when Semester, Credit & Exam Duration are exact matches.",
                             width="medium",
                         ),
                     },
-                    key="common_module_mapping_editor",
+                    key=editor_key,
                 )
 
-                manual_module_map = {}
-                if mapping_df is not None and not mapping_df.empty:
-                    for _, m_row in mapping_df.iterrows():
-                        desc = clean_text(m_row.get("Module Description (as in file)", ""))
-                        group = clean_text(m_row.get("Common Group Name", ""))
-                        if desc and desc.lower() != "nan" and group and group.lower() != "nan":
-                            manual_module_map[desc] = group
+                current_records, manual_module_map = _editor_df_to_records_and_map(mapping_df)
+
+                btn_col1, btn_col2, btn_col3 = st.columns([1.4, 1.4, 2.2])
+                with btn_col1:
+                    if st.button(
+                        "💾 Save Mappings to Database",
+                        key="save_cmm_db_btn",
+                        disabled=not saved_meta.get("available", False),
+                        use_container_width=True,
+                        help="Save the current table to Firebase (shared across all ExamAutomationSuite users).",
+                    ):
+                        u_email, u_name = _get_logged_in_user_identity()
+                        ok, msg, saved_recs = save_common_module_mappings(
+                            current_records, updated_by=u_email, updated_by_name=u_name
+                        )
+                        st.session_state["cmm_base_df"] = _mappings_list_to_editor_df(saved_recs)
+                        st.session_state["cmm_editor_version"] += 1
+                        st.session_state["cmm_flash_msg"] = (ok, msg)
+                        st.rerun()
+
+                with btn_col2:
+                    if st.button(
+                        "🔄 Reload Saved Mappings",
+                        key="reload_cmm_db_btn",
+                        disabled=not saved_meta.get("available", False),
+                        use_container_width=True,
+                        help="Discard unsaved edits and reload the latest mappings from the database.",
+                    ):
+                        clear_common_mappings_cache()
+                        fresh = load_saved_common_mappings()
+                        st.session_state["cmm_base_df"] = _mappings_list_to_editor_df(fresh["mappings"])
+                        st.session_state["cmm_editor_version"] += 1
+                        st.session_state["cmm_flash_msg"] = (
+                            True,
+                            f"Reloaded {len(fresh['mappings'])} saved mapping(s) from {fresh['backend_name']}.",
+                        )
+                        st.rerun()
+
+                with btn_col3:
+                    if current_records != saved_meta["mappings"]:
+                        st.info("Unsaved edits in table — applied to this run; click Save to keep permanently.")
 
     st.divider()
 
@@ -2737,7 +3059,6 @@ def main():
                         k3.metric("Common Groups (2+ Prog/Col)", solver_info["common_module_groups"])
                         k4.metric("Included / Excluded Rows", f"{solver_info['included_rows']} / {solver_info['excluded_rows']}")
 
-                        # Common Module Matching Review Panel (critical for verifying 80% fuzzy matches!)
                         auto_fdf = solver_info.get("auto_fuzzy_df")
                         blocked_fdf = solver_info.get("blocked_fuzzy_df")
                         man_mis_df = solver_info.get("manual_mismatches_df")
@@ -2872,15 +3193,20 @@ Two or more modules are grouped onto the **same Day and exact same Time** (and h
 1. **Current Session (Semester)** is an exact match.
 2. **Credit** is an exact match (treating `4` and `4.0` as equal; blank credits never auto-merge across programs).
 3. **Exam Duration** is an exact match (treating `02:00` and `02:00:00` as equal).
-4. **Subject Name matches** — ignoring capitalization, extra/invisible copy-paste spaces, special characters (`&` becomes `AND`; `-`, `/`, commas, etc. become spaces), trailing `I` / `II` / `III`, and **Module Abbreviation/Code**.
-   * **Similarity slider (default: 80%):** Automatically pairs minor spelling variations (such as *"Business Law"* and *"Business Laws"*) strictly inside the same Session + Credit + Duration group. Always check the **Common Module Matching Report** on-screen after generating—if two different subjects got paired (e.g., *Financial Management* vs *Strategic Financial Management* at 80%), raise the slider to `85%–95%`.
+4. **Subject Name matches** — ignoring **case** (UPPER / lower / Sentence), **all spaces** (including hidden copy-paste spaces), **all special characters**, **brackets** `( ) [ ] { }` (words inside brackets are kept, e.g. *"Taxation (Direct)"* matches *"Taxation Direct"*), `&` vs `AND`, trailing `I` / `II` / `III`, and **Module Abbreviation/Code**.
+   * **Similarity slider (default: 85%):** Automatically pairs minor spelling variations (such as *"Business Law"* and *"Business Laws"*) strictly inside the same Session + Credit + Duration group. Review the **Common Module Matching Report** on-screen after generating; adjust the slider up or down anytime.
 5. **No shared student:** If even **one student** is enrolled in both subjects, the tool **automatically blocks** the fuzzy merge so that student never has two papers at the same time.
 6. **2+ programs or colleges (for highlighting):** A subject is highlighted as **Common** in Excel only when it spans **two or more different programs or colleges** (different codes inside the same single program remain uncolored).
 
-*Manual Common Module Mapping follows the exact same Session, Credit, and Exam Duration rule.* If you manually assign two papers with different Credit, Duration, or Session to the same group name, the tool keeps them separate and displays a warning table explaining why.
+---
+### 4. Saved Manual Common Module Mapping (Firebase Database)
+When two common papers have completely different names (for example, **`GST-I`** and **`Indirect Tax-I`**), map both to the exact same **Common Group Name** in the 2-column table under *Advanced Scheduling Options*:
+* **Shared persistence:** Click **💾 Save Mappings to Database** to store the table in ExamAutomationSuite's **Firebase Cloud Firestore** database (or local SQLite when running offline). Saved mappings load automatically for every logged-in ExamAutomationSuite user on future runs.
+* **Reload anytime:** Click **🔄 Reload Saved Mappings** to discard unsaved edits and pull the latest saved table.
+* **Smart matching + safety checks:** Lookup ignores case, spaces, special characters, and brackets (so saving `GST-I` also catches `GST - I` or `GST(I)`), and the scheduler **still enforces exact Semester, Credit, and Exam Duration** before grouping any manual entries together. Mismatches or shared-student conflicts are highlighted in the **Common Module Matching Report**.
 
 ---
-### 4. Step-by-Step Options Explained Simply
+### 5. Step-by-Step Options Explained Simply
 * **Examination Type:** Switch between **Regular Examination** and **Re-Examination**.
 * **Exam Start Date:** First date exams can begin. Sundays are automatically skipped.
 * **Exam Start Time:** Daily start time (07:00 AM to 03:00 PM in 30-minute steps). Each paper's end time is calculated automatically by adding its duration.
@@ -2892,25 +3218,26 @@ Two or more modules are grouped onto the **same Day and exact same Time** (and h
 * **Timetable Sheet Display Options:** When both **Show Academic Years** and **Show Student Count** are ticked, each module displays one line per Academic Year and count (for example, `(2025 | 2)` and `(2026 | 10)`).
 
 ---
-### 5. Included vs. Excluded Rows
+### 6. Included vs. Excluded Rows
 Every uploaded row is accounted for (**Included Rows + Excluded Rows = Total Uploaded Rows**):
 * **Regular Examination:** Keeps `WRIT` rows (when `Student NA` exists) with non-blank Module Description & Student Number; logs everything else in **Excluded Data** with the exact reason.
 * **Re-Examination:** Keeps rows where `GR Applicable = YES`, `Appraisal Description = Sem Actual`, **and** a matching `WRIT` / `GR = Y` entry exists in `ZACAD_REPORT`. Everything else (including unmatched *Incomplete Data*) is recorded in **Excluded Data** with the exact reason.
 
 ---
-### 6. Sheets in the Downloaded Excel Workbook
-* **`Regular Examination` / `Re-Examination`** — Flat schedule **split by Academic Year**. Only true common modules (exact Session + Credit + Duration, 2+ programs/colleges) are highlighted using 36 distinct pastel colors. Different Credit/Duration groups with the same name get **separate colors** (or no color if only 1 program).
-* **`Timetable`** — Combined print-ready grid for all colleges with uniform column widths, wrapped text, auto-sized row heights, and thick borders separating colleges and exam days.
-* **`Timetable (NMC)`, `Timetable (MBC)`, `Timetable (UPG)`** — Separate college-wise printable timetables using identical column sizing, automatically hiding dates/slots where that college has no exam.
-* **`Analysis`** — College- and session-wise summary showing **`Modules (Rows)`** (unique module codes with total exam rows in brackets) and **`Total Students`**. Automatically adds **All Sessions Total** if a college has 2+ semesters, plus a bold **Grand Total** row at the bottom.
-* **`OSM TT (NMC)`, `OSM TT (MBC)`, `OSM TT (UPG)`** — Upload-ready OSM sheets split by Academic Year, sorted by **Date → Time → Duration → Program Code → Module Code → Academic Year**.
+### 7. Sheets in the Downloaded Excel Workbook
+All schedule, timetable, summary, and OSM sheets arrange each exam date's rows in **ascending exam duration order** — shorter papers first, followed by longer papers (for example: `11:30 am to 12:30 pm`, `11:30 am to 01:30 pm`, `11:30 am to 02:00 pm`).
+* **`Regular Examination` / `Re-Examination`** — Flat schedule **split by Academic Year**. Only true common modules (exact Session + Credit + Duration, 2+ programs/colleges) are highlighted using 36 distinct pastel colors.
+* **`Combined_TimeTable`** — Combined print-ready grid for all colleges with uniform column widths, wrapped text, auto-sized row heights, ascending duration rows per day, and thick borders separating colleges and exam days.
+* **`Timetable (NMC)`, `Timetable (MBC)`, `Timetable (UPG)`** — Separate college-wise printable timetables using identical column sizing and ascending duration order, automatically hiding dates/slots where that college has no exam.
+* **`Analysis`** — College- and session-wise summary (ordered identically to `Combined_TimeTable`) showing **`Modules (Rows)`** (unique module codes with total exam rows in brackets) and **`Total Students`**. Automatically adds **All Sessions Total** if a college has 2+ semesters, plus a bold **Grand Total** row at the bottom.
+* **`OSM TT (NMC)`, `OSM TT (MBC)`, `OSM TT (UPG)`** — Upload-ready OSM sheets split by Academic Year, sorted by **Date → Time → Duration (shortest first) → Program Code → Module Code → Academic Year**.
 * **`Included Data`** — All included raw rows plus four green-headed columns: **`Scheduled Exam Date`**, **`Scheduled Exam Time`**, **`Scheduled Day`**, and **`Scheduled Exam Duration`**.
 * **`Excluded Data`** — All left-out raw rows plus a red-headed **`Exclusion Reason`** column.
 * **`Incomplete Data`** *(Re-Examination only, when applicable)* — Unmatched `ZREEXAM_REPORT` rows needing verification in `ZACAD_REPORT`.
 
 ---
-### 7. Quick Tips
-* **Common-module colors in crowded cells:** If two different common modules share the exact same program cell (same date/time/program), Excel can show only one background color (the longer paper's color). All common modules remain properly colored on the main sheet.
+### 8. Quick Tips
+* **Common-module colors in crowded cells:** If two different common modules share the exact same program cell (same date/time/program), Excel can display only one background color. All common modules remain properly colored on the main sheet.
             """
         )
 
